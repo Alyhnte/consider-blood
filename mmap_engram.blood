@@ -1,0 +1,137 @@
+namespace consider_blood.mmap_engram
+
+/// Zero-copy, read-only memory-mapped `O(1)` static engram store backed by Blood's
+/// linear `std.ReadMap` (`std.sys.Fs.mmap_ro_os`).
+///
+/// Because `MmapEngramStore` is a `linear struct`, the underlying memory mapping can never
+/// leak or dangle and must be explicitly released via `MmapEngramStore.close(move store)`.
+pub linear struct MmapEngramStore {
+    priv dim: u64
+    priv num_tables: u64
+    priv bits_per_table: u64
+    priv hyperplanes: Vec<consider_blood.math.DenseMatrix>
+    priv gate_weights: Vec<f64>
+    priv tables_byte_offset: u64
+    priv mapping: std.ReadMap
+}
+
+/// Writes a frozen `StaticEngramStore` to disk via `std.sys.Fs` (`ENGR0001` + trailing `BLAKE3`).
+pub fn write_engram_file(store: consider_blood.engram.StaticEngramStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = store.to_mmap_bytes()
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Opens a read-only memory-mapped engram file, verifying its magic header, byte layout,
+/// and trailing `BLAKE3` integrity checksum before allowing zero-copy `O(1)` lookups.
+pub fn MmapEngramStore.open(path: str) -> MmapEngramStore needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    errdefer {
+        let _closed = try {
+            mapping.close()?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+    }
+
+    let bytes = mapping.view_of()
+    if bytes.len() < 8 + 24 + 32 {
+        fail .InvalidData { msg: "mmap engram file too short" }
+    }
+    let payload_len = bytes.len() - 32
+    let computed = std.hash.blake3(bytes[0..payload_len])
+    if !std.crypto.ct_eq(computed, bytes[payload_len..bytes.len()]) {
+        fail .ChecksumMismatch { msg: "mmap engram BLAKE3 checksum failed" }
+    }
+    let magic = std.bytes.of_str("ENGR0001")
+    if !std.crypto.ct_eq(bytes[0..8], magic) {
+        fail .InvalidData { msg: "invalid mmap engram magic header" }
+    }
+
+    let dim = read_u64_le(bytes, 8)
+    let num_tables = read_u64_le(bytes, 16)
+    let bits_per_table = read_u64_le(bytes, 24)
+    if dim == 0 || num_tables == 0 || bits_per_table == 0 || bits_per_table > 16 {
+        fail .InvalidData { msg: "invalid mmap engram header dimensions" }
+    }
+
+    let table_size = 1u64 << bits_per_table
+    let gate_bytes = dim * 8
+    let hp_floats = bits_per_table * dim
+    let hp_bytes = num_tables * hp_floats * 8
+    let tables_byte_offset = 32 + gate_bytes + hp_bytes
+    let tables_bytes = num_tables * table_size * dim * 8
+    if tables_byte_offset + tables_bytes != payload_len {
+        fail .InvalidData { msg: "mmap engram byte length mismatch" }
+    }
+
+    let cur: u64 = 32
+    let gate_weights = Vec.with_capacity<f64>(dim)
+    for _ in 0..dim {
+        gate_weights.push(std.f64.from_bits(read_u64_le(bytes, cur)))
+        cur += 8
+    }
+
+    let hyperplanes = Vec.with_capacity<consider_blood.math.DenseMatrix>(num_tables)
+    for _ in 0..num_tables {
+        let data = Vec.with_capacity<f64>(hp_floats)
+        for _ in 0..hp_floats {
+            data.push(std.f64.from_bits(read_u64_le(bytes, cur)))
+            cur += 8
+        }
+        hyperplanes.push(consider_blood.math.DenseMatrix.from_row_major(bits_per_table, dim, move data)?)
+    }
+
+    MmapEngramStore {
+        dim,
+        num_tables,
+        bits_per_table,
+        hyperplanes,
+        gate_weights,
+        tables_byte_offset,
+        mapping,
+    }
+}
+
+pub fn MmapEngramStore.dim(s: MmapEngramStore) -> u64 { s.dim }
+pub fn MmapEngramStore.mapped_bytes(s: MmapEngramStore) -> u64 { s.mapping.view_of().len() }
+
+/// Zero-copy `O(1)` lookup reading directly from the `std.ReadMap` byte view.
+pub fn MmapEngramStore.lookup(s: MmapEngramStore, q_hat: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if q_hat.len() != s.dim {
+        fail .DimensionMismatch { expected: s.dim, actual: q_hat.len() }
+    }
+    let gate = consider_blood.math.sigmoid(consider_blood.math.dot(s.gate_weights, q_hat))
+    let inv_b = 1.0 / s.num_tables.to_f64()
+    let bytes = s.mapping.view_of()
+    let table_size = 1u64 << s.bits_per_table
+    let acc = Vec.filled<f64>(s.dim, 0.0)
+
+    for t in 0..s.num_tables {
+        let idx = consider_blood.engram.hash_lsh_bucket(s.hyperplanes[t], q_hat, s.bits_per_table, t)
+        let off = s.tables_byte_offset + (t * table_size + idx) * s.dim * 8
+        for j in 0..s.dim {
+            acc[j] += std.f64.from_bits(read_u64_le(bytes, off + j * 8))
+        }
+    }
+
+    let scale = gate * inv_b
+    for j in 0..s.dim {
+        acc[j] *= scale
+    }
+    acc
+}
+
+/// Explicitly closes the linear `std.ReadMap` backing this engram store.
+pub fn MmapEngramStore.close(move s: MmapEngramStore) fails { std.os.Errno } {
+    let MmapEngramStore { mapping, .. } = s
+    mapping.close()?
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let acc: u64 = 0
+    for shift in 0..8 {
+        acc |= (bytes[at + shift].to_u64() << (shift * 8))
+    }
+    acc
+}

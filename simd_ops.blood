@@ -1,0 +1,38 @@
+namespace consider_blood.simd_ops
+
+/// Hardware-accelerated 4-wide `f64` dot product using `std.simd.f64x4` fused multiply-add (`fma`).
+pub fn dot_f64x4(x: [f64], y: [f64]) -> f64 {
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let acc_v = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        acc_v = std.simd.f64x4.fma(vx, vy, acc_v)
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(acc_v)
+    while i < n {
+        acc += x[i] * y[i]
+        i += 1
+    }
+    acc
+}
+
+/// Vectorized episodic cosine similarity scan over a flat row-major key table (`num_slots x dim`).
+pub fn episodic_cosine_sims_simd(
+    keys_flat: [f64],
+    query: [f64],
+    num_slots: u64,
+    dim: u64
+) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if query.len() != dim || keys_flat.len() != num_slots * dim {
+        fail .DimensionMismatch { expected: num_slots * dim, actual: keys_flat.len() }
+    }
+    let out = Vec.with_capacity<f64>(num_slots)
+    for slot in 0..num_slots {
+        let off = slot * dim
+        out.push(dot_f64x4(keys_flat[off..(off + dim)], query))
+    }
+    out
+}

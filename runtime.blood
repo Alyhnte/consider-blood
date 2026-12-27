@@ -1,0 +1,120 @@
+namespace consider_blood.runtime
+
+/// Single multimodal sensory frame pushed into the bounded `Channel<SensoryFrame>` queue.
+pub struct SensoryFrame {
+    pub timestamp_us: u64
+    pub vision: Option<Vec<f64>>
+    pub audio: Option<Vec<f64>>
+    pub text: Option<Vec<f64>>
+    pub transcript: str
+    pub user_speaking: f64
+    pub pause_ms: u64
+}
+
+/// Real-time telemetry emitted after each 80 ms cognitive clock tick.
+@derive(Copy)
+pub struct TickTelemetry {
+    pub tick_index: u64
+    pub policy: consider_blood.duplex.DuplexPolicy
+    pub mode: consider_blood.arbitrator.ComputeMode
+    pub veto_intensity: f64
+    pub anokhin_surprise: f64
+    pub dropped_frames: u64
+    pub clause_completion: f64
+    pub backchannel_cue: f64
+}
+
+/// Bounded 80 ms full-duplex runtime backed by Blood's linear `std.sync.Channel<SensoryFrame>`
+/// and streaming agglutinative `SyntacticEstimator`.
+pub linear struct DuplexRuntime {
+    priv cell: consider_blood.cell.CognitiveCell
+    priv ingress: std.sync.Channel<SensoryFrame>
+    priv tick_counter: u64
+}
+
+pub fn DuplexRuntime.new(move cell: consider_blood.cell.CognitiveCell, ring_capacity: u64) -> DuplexRuntime {
+    let cap = if ring_capacity < 2 { 2 } else { ring_capacity }
+    DuplexRuntime {
+        cell,
+        ingress: std.sync.Channel.new<SensoryFrame>(cap),
+        tick_counter: 0,
+    }
+}
+
+/// Non-blocking frame push into the bounded channel; returns `false` on overflow.
+pub fn DuplexRuntime.try_push_frame(rt: DuplexRuntime, move frame: SensoryFrame) -> bool {
+    match rt.ingress.try_send(move frame) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Drains stale backlog, retains only the freshest frame, estimates syntactic completion,
+/// and advances one 80 ms cognitive tick.
+pub fn DuplexRuntime.tick_once<R: consider_blood.arbitrator.RuleOperator>(
+    mut rt: DuplexRuntime,
+    reward: f64,
+    mut rule_op: R
+) -> TickTelemetry fails { consider_blood.error.CoreError } {
+    let drained = Vec.new<SensoryFrame>()
+    let count = rt.ingress.drain(mut drained)
+    let dropped: u64 = if count > 1 { count - 1 } else { 0 }
+
+    let input = if count > 0 {
+        let latest = drained[count - 1]
+        let syn = consider_blood.syntax.estimate_turn_state(latest.transcript, latest.pause_ms)
+        let vis: Option<Vec<f64>> = match latest.vision {
+            .Some(v) => Option.Some<Vec<f64>>(consider_blood.math.clone_vec(v)),
+            .None => Option.None<Vec<f64>>,
+        }
+        let aud: Option<Vec<f64>> = match latest.audio {
+            .Some(a) => Option.Some<Vec<f64>>(consider_blood.math.clone_vec(a)),
+            .None => Option.None<Vec<f64>>,
+        }
+        let txt: Option<Vec<f64>> = match latest.text {
+            .Some(t) => Option.Some<Vec<f64>>(consider_blood.math.clone_vec(t)),
+            .None => Option.None<Vec<f64>>,
+        }
+        consider_blood.cell.SensoryInput {
+            vision: vis,
+            audio: aud,
+            text: txt,
+            user_speaking: latest.user_speaking,
+            clause_completion: syn.clause_completion,
+            backchannel_cue: syn.backchannel_cue,
+        }
+    } else {
+        consider_blood.cell.SensoryInput {
+            vision: .None,
+            audio: .None,
+            text: .None,
+            user_speaking: 0.0,
+            clause_completion: 1.0,
+            backchannel_cue: 0.0,
+        }
+    }
+
+    let cc = input.clause_completion
+    let bc = input.backchannel_cue
+    let out = rt.cell.step_sync(input, reward, mut rule_op)?
+    let idx = rt.tick_counter
+    rt.tick_counter += 1
+
+    TickTelemetry {
+        tick_index: idx,
+        policy: out.duplex.policy,
+        mode: out.mode,
+        veto_intensity: out.circuit_breaker.veto_intensity,
+        anokhin_surprise: out.anokhin_surprise,
+        dropped_frames: dropped,
+        clause_completion: cc,
+        backchannel_cue: bc,
+    }
+}
+
+/// Releases the linear `Channel<SensoryFrame>` and returns the owned `CognitiveCell`.
+pub fn DuplexRuntime.into_cell(move rt: DuplexRuntime) -> consider_blood.cell.CognitiveCell {
+    let DuplexRuntime { cell, ingress, .. } = rt
+    ingress.release()
+    cell
+}

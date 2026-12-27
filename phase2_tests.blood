@@ -1,0 +1,148 @@
+namespace consider_blood.tests.phase2
+
+priv fn basis(dim: u64, idx: u64) -> Vec<f64> {
+    let v = Vec.filled<f64>(dim, 0.0)
+    v[idx] = 1.0
+    v
+}
+
+test "phase2 simd: f64x4 dot and episodic scan match scalar reference" {
+    let dim: u64 = 19 // deliberately non-multiple of 4 to verify scalar tail
+    let num_slots: u64 = 12
+    let keys_flat = Vec.with_capacity<f64>(num_slots * dim)
+    let query = Vec.with_capacity<f64>(dim)
+    for j in 0..dim {
+        query.push((j.to_f64() - 9.0) * 0.13)
+    }
+    for s in 0..num_slots {
+        for j in 0..dim {
+            keys_flat.push(((s * 7 + j * 3) % 17).to_f64() * 0.1 - 0.8)
+        }
+    }
+
+    let sims = consider_blood.simd_ops.episodic_cosine_sims_simd(keys_flat, query, num_slots, dim)?
+    assert sims.len() == num_slots
+    for s in 0..num_slots {
+        let row = Vec.with_capacity<f64>(dim)
+        for j in 0..dim { row.push(keys_flat[s * dim + j]) }
+        let expected = consider_blood.math.dot(row, query)
+        assert std.f64.abs(sims[s] - expected) < 1e-12
+    }
+}
+
+test "phase2 syntax: Turkish agglutinative completion and backchannel estimation" {
+    // Unfinished Turkish gerund clause ("...kesip") -> low completion, no premature cut-off
+    let unf = consider_blood.syntax.estimate_turn_state("Bence şu kırmızı kabloyu kesip", 350)
+    assert unf.clause_completion < 0.30
+    assert unf.backchannel_cue >= 0.70
+
+    // Open conjunction ("...ve") -> very low completion
+    let conn = consider_blood.syntax.estimate_turn_state("Kabloyu kontrol ettim ve", 100)
+    assert conn.clause_completion < 0.20
+
+    // Finished finite verb + terminal punctuation -> high completion
+    let fin = consider_blood.syntax.estimate_turn_state("Bence şu kırmızı kabloyu kestim.", 100)
+    assert fin.clause_completion >= 0.90
+}
+
+test "phase2 mmap native: linear MmapEngramStore bit-exact parity and tamper rejection" {
+    provide { std.sys.MemFs } {
+        let dim: u64 = 16
+        let eb = consider_blood.engram.StaticEngramBuilder.new(dim, 4, 6, 777)?
+        let k1 = consider_blood.math.normalize_unit([1.0, 0.5, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        let v1 = basis(dim, 3)
+        eb.insert_fact(k1, v1)?
+        let ram = eb.build()
+
+        consider_blood.mmap_engram.write_engram_file(ram, "base.engr")?
+        {
+            let mapped = consider_blood.mmap_engram.MmapEngramStore.open("base.engr")?
+            defer {
+                let _closed = try {
+                    mapped.close()?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false
+                }
+            }
+            assert mapped.mapped_bytes() > 0
+
+            let r_ram = ram.lookup(k1)?
+            let r_mmap = mapped.lookup(k1)?
+            for j in 0..dim {
+                assert std.f64.abs(r_ram[j] - r_mmap[j]) < 1e-12
+            }
+        }
+
+        // Flip 1 byte in MemFs file -> BLAKE3 integrity MUST reject open() with ChecksumMismatch
+        let raw = std.sys.Fs.read("base.engr")?
+        raw[40] = raw[40] ^ 0x01u8
+        std.sys.Fs.write("corrupt.engr", raw)?
+        let rejected = try {
+            let bad = consider_blood.mmap_engram.MmapEngramStore.open("corrupt.engr")?
+            bad.close()?
+            false
+        } catch {
+            consider_blood.error.CoreError.ChecksumMismatch { .. } => true,
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "phase2 runtime native: bounded Channel backlog drop and live emergency interrupt" {
+    let dim: u64 = 8
+    let danger_key = basis(dim, 7)
+    let safe_key = basis(dim, 1)
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "high_voltage_hazard",
+            key: consider_blood.math.clone_vec(danger_key),
+            value: basis(dim, 6),
+        }
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.episodic.capacity = 4
+    cfg.episodic.top_k = 2
+    cfg.episodic.t_0 = 0.05
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    cell.memory.episodic.write_slot(0, safe_key, basis(dim, 2), 0.3, 2.0, 0)?
+
+    let rt = consider_blood.runtime.DuplexRuntime.new(move cell, 16)
+    defer { let _ = rt.into_cell() }
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    // Push 5 stale safe frames while user speaks mid-sentence -> 4 dropped, ListenBackchannel!
+    for i in 0..5 {
+        assert rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+            timestamp_us: i * 1000,
+            vision: .None,
+            audio: .None,
+            text: .Some(consider_blood.math.clone_vec(safe_key)),
+            transcript: "Bence şu kırmızı kabloyu kesip",
+            user_speaking: 1.0,
+            pause_ms: 350,
+        })
+    }
+    let tel0 = rt.tick_once(0.0, mut rule_op)?
+    assert tel0.dropped_frames == 4
+    assert tel0.clause_completion < 0.30
+    assert tel0.policy == consider_blood.duplex.DuplexPolicy.ListenBackchannel
+
+    // Next tick: live vision frame spots danger mid-sentence -> EmergencyInterrupt!
+    assert rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+        timestamp_us: 80000,
+        vision: .Some(danger_key),
+        audio: .None,
+        text: .None,
+        transcript: "Bence şu kırmızı kabloyu kesip",
+        user_speaking: 1.0,
+        pause_ms: 100,
+    })
+    let tel1 = rt.tick_once(-1.0, mut rule_op)?
+    assert tel1.veto_intensity >= 0.85
+    assert tel1.policy == consider_blood.duplex.DuplexPolicy.EmergencyInterrupt
+}

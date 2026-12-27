@@ -95,6 +95,43 @@ pub fn StaticEngramBuilder.build(move b: StaticEngramBuilder) -> StaticEngramSto
 
 pub fn StaticEngramStore.dim(s: StaticEngramStore) -> u64 { s.dim }
 pub fn StaticEngramStore.num_tables(s: StaticEngramStore) -> u64 { s.num_tables }
+pub fn StaticEngramStore.bits_per_table(s: StaticEngramStore) -> u64 { s.bits_per_table }
+
+/// Serializes the frozen engram store into the flat `ENGR0001` binary format with trailing `BLAKE3` digest.
+pub fn StaticEngramStore.to_mmap_bytes(s: StaticEngramStore) -> Vec<u8> {
+    let table_size = 1u64 << s.bits_per_table
+    let buf = Vec.with_capacity<u8>(64 + s.num_tables * table_size * s.dim * 8)
+    buf.push_str("ENGR0001")
+    buf.push_u64_le(s.dim)
+    buf.push_u64_le(s.num_tables)
+    buf.push_u64_le(s.bits_per_table)
+    for j in 0..s.dim {
+        buf.push_u64_le(s.gate_weights[j].to_bits())
+    }
+    for t in 0..s.num_tables {
+        let hp = s.hyperplanes[t]
+        for idx in 0..hp.data.len() {
+            buf.push_u64_le(hp.data[idx].to_bits())
+        }
+    }
+    for t in 0..s.num_tables {
+        for b in 0..table_size {
+            for j in 0..s.dim {
+                buf.push_u64_le(s.tables[t][b][j].to_bits())
+            }
+        }
+    }
+    let digest = std.hash.blake3(buf)
+    for i in 0..32 {
+        buf.push_byte(digest[i])
+    }
+    buf
+}
+
+/// Public LSH bucket hash helper shared with `MmapEngramStore`.
+pub fn hash_lsh_bucket(hp: consider_blood.math.DenseMatrix, q_hat: Vec<f64>, bits: u64, table_idx: u64) -> u64 {
+    hash_lsh(hp, q_hat, bits, table_idx)
+}
 
 /// Performs `O(1)` lookup `r_0 = sigmoid(w_0^T q_hat) * (1/B) * sum_b B_static[idx_b(q_hat)]`.
 pub fn StaticEngramStore.lookup(s: StaticEngramStore, q_hat: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {

@@ -6,8 +6,8 @@ Built natively for Blood `0.0.25`, leveraging Blood's compile-time ownership, **
 
 - **Sealed Immutable Constitution (`constitution.blood`):** `ConstitutionalCore` stores all fields as `priv` with zero `mut` methods; `CognitiveCell.constitution` returns a read-only `view` that online learning can never mutate.
 - **True Linear Capability Tokens (`interlock.blood`):** `ApprovedAction` is a `pub linear struct` sealed to `consider_blood.interlock`—the Blood compiler rejects any code path that drops an authorized action without explicitly consuming it via `ApprovedAction.consume(move action)`, gated by single-use `BLAKE3(payload || nonce)`.
-- **Four-Channel Hybrid Memory & Consolidation:** $O(1)$ LSH static base (`engram.blood`), uncertainty-aware `k-WTA` episodic slots & HeLa-Mem neighbor-enriched consolidation (`episodic.blood`), Hope CMS + MIRAS-YAAD Huber-delta + RWKV-7 intuition matrices (`cms_matrix.blood`), clamp-free $[0, 1]$ zero-diagonal sparse CSR Hebbian graph (`hebbian.blood`), and head-wise symmetric familiarity tracking (`familiarity.blood`).
-- **Kahan-Parlett Orthogonal Circuit Breaker & 80 ms Full-Duplex Gate:** Two-pass modified Gram-Schmidt with relative collinearity guard (`circuit_breaker.blood`) paired with a $w_1 > w_4$ politeness/emergency gate (`duplex.blood`) and zero-`exp` linear-scaling + damped-Newton Sinkhorn-Knopp mHC working memory (`math.blood`, `arbitrator.blood`).
+- **Four-Channel Hybrid Memory, Linear `std.ReadMap` & Consolidation:** $O(1)$ LSH static base (`engram.blood`) with zero-copy `BLAKE3`-verified `std.ReadMap` DRAM offload (`mmap_engram.blood`), `std.simd.f64x4` vectorized episodic scans (`simd_ops.blood`), uncertainty-aware `k-WTA` episodic slots & HeLa-Mem neighbor-enriched consolidation (`episodic.blood`), Hope CMS + MIRAS-YAAD Huber-delta + RWKV-7 intuition matrices (`cms_matrix.blood`), clamp-free $[0, 1]$ zero-diagonal sparse CSR Hebbian graph (`hebbian.blood`), and head-wise symmetric familiarity tracking (`familiarity.blood`).
+- **Kahan-Parlett Orthogonal Circuit Breaker, Agglutinative Turn-Taking & Bounded `Channel` Runtime:** Two-pass modified Gram-Schmidt with relative collinearity guard (`circuit_breaker.blood`), Turkish/English agglutinative syntactic completion & backchannel estimation (`syntax.blood`), $w_1 > w_4$ politeness/emergency gate (`duplex.blood`), bounded `std.sync.Channel<SensoryFrame>` full-duplex runtime (`runtime.blood`), and zero-`exp` linear-scaling + damped-Newton Sinkhorn-Knopp mHC working memory (`math.blood`, `arbitrator.blood`).
 - **Service-Injected Tamper-Evident Persistence (`persistence.blood`):** `BLAKE3`-signed online memory snapshots using Blood's `needs { std.sys.Fs }` service (testable in-memory under `provide { std.sys.MemFs }`), deliberately excluding `ConstitutionalCore`.
 
 ---
@@ -21,7 +21,7 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`):
 blood check
 blood lint
 
-# Run the complete 20/20 test suite (VM property tests + native host-effect CancelSource/MemFs + heavy stress)
+# Run the complete 24/24 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel + heavy stress)
 blood test --all-reaching
 
 # Run native -O3 heavy scale benchmark (250 ticks, dim=128, H=8, N_e=256, N_a=16)
@@ -39,7 +39,9 @@ consider-blood/
 ├── error.blood             # CoreError enum
 ├── math.blood              # DenseMatrix, zero-exp Sinkhorn-Knopp + Newton, Jacobi spectral norm
 ├── constitution.blood      # Read-only ConstitutionalCore (priv fields, zero mut methods)
-├── engram.blood            # O(1) LSH StaticEngramStore & builder
+├── engram.blood            # O(1) LSH StaticEngramStore & ENGR0001 serializer
+├── mmap_engram.blood       # Linear std.ReadMap zero-copy DRAM-offload engram store
+├── simd_ops.blood          # std.simd.f64x4 vectorized dot & episodic cosine scan
 ├── episodic.blood          # Uncertainty-aware k-WTA & HeLa-Mem consolidation
 ├── cms_matrix.blood        # Hope CMS + MIRAS-YAAD Huber + RWKV-7
 ├── hebbian.blood           # Clamp-free [0,1] zero-diagonal CSR graph
@@ -48,11 +50,14 @@ consider-blood/
 ├── circuit_breaker.blood   # Two-pass Kahan-Parlett orthogonal CircuitBreaker
 ├── arbitrator.blood        # KAIST arbitrator, Sinkhorn mHC & RuleOperator trait
 ├── duplex.blood            # 80 ms full-duplex communication gate (w_1 > w_4)
+├── syntax.blood            # Agglutinative (Turkish/English) clause & backchannel estimator
+├── runtime.blood           # Linear std.sync.Channel<SensoryFrame> 80 ms full-duplex runtime
 ├── interlock.blood         # Linear ApprovedAction & single-use BLAKE3 interlock
 ├── persistence.blood       # BLAKE3-signed snapshots via std.sys.Fs / MemFs
 ├── cell.blood              # Integrated 6-stage CognitiveCell
 ├── invariants_tests.blood  # 5 mathematical invariants + std.Tape property tests
 ├── scenarios_tests.blood   # 4 behavioral scenarios + cancellation + snapshot tests
+├── phase2_tests.blood      # SIMD, syntax, linear ReadMap mmap & Channel runtime tests
 └── stress_tests.blood      # Light & heavy adversarial numerical/interlock stress suite
 ```
 
@@ -60,7 +65,8 @@ consider-blood/
 
 ## TODO
 
-- [ ] **Memory-Mapped Engram (`std.ReadMap`):** Port DRAM-offload $O(1)$ engram lookups onto Blood's linear `std.ReadMap` (`std.sys.Fs.mmap_ro_os`).
-- [ ] **Structured Concurrency 80 ms Runtime (`std.tasks`):** Non-blocking full-duplex actor loop using `scope`, `race`, `Channel<T>`, and `Tasks.Deterministic` simulation tests.
-- [ ] **SIMD & GPU Acceleration (`std.simd` / `pkg/gpu`):** Vectorize episodic cosine scans and fused CMS Huber-delta updates.
+- [x] **Memory-Mapped Engram (`std.ReadMap`):** Zero-copy DRAM-offload $O(1)$ engram store with `BLAKE3` integrity verification (`mmap_engram.blood`).
+- [x] **Bounded 80 ms Full-Duplex Runtime & Agglutinative Syntax (`std.sync.Channel`):** Stale-backlog dropping `DuplexRuntime` (`runtime.blood`) + Turkish/English syntactic turn-taking estimator (`syntax.blood`).
+- [x] **SIMD Vectorization (`std.simd.f64x4`):** Vectorized dot products and episodic cosine scans (`simd_ops.blood`).
+- [ ] **GPU Compute Shaders (`pkg/gpu`):** Offload large-scale episodic scans and CMS updates to GPU compute shaders once Blood's `pkg/gpu` matures.
 - [ ] **Native Multimodal Encoders & Trained $\Phi_\theta$:** Streaming audio/vision capture and learned latent rule operators.

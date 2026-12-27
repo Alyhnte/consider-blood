@@ -1,0 +1,74 @@
+namespace consider_blood.syntax
+
+/// Estimated turn-taking signals for agglutinative / head-final and English speech streams.
+@derive(Copy)
+pub struct SyntaxEstimate {
+    /// Probability that the current clause is syntactically complete (`psi_end in [0, 1]`).
+    pub clause_completion: f64
+    /// Opportunity for a brief non-intrusive backchannel acknowledgement (`psi_cue in [0, 1]`).
+    pub backchannel_cue: f64
+}
+
+/// Deterministic streaming clause-completion and backchannel estimator supporting
+/// agglutinative (Turkish) and analytic (English) turn-taking cues.
+pub fn estimate_turn_state(transcript: str, pause_ms: u64) -> SyntaxEstimate {
+    let trimmed = transcript.trim()
+    if trimmed.is_empty() {
+        return SyntaxEstimate { clause_completion: 1.0, backchannel_cue: 0.0 }
+    }
+
+    // Explicit terminal punctuation indicates a completed turn.
+    if trimmed.ends_with(".") || trimmed.ends_with("?") || trimmed.ends_with("!") {
+        return SyntaxEstimate { clause_completion: 0.96, backchannel_cue: 0.1 }
+    }
+
+    // Extract last whitespace-delimited token.
+    let parts = trimmed.split(" ")
+    let last = ""
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            last = tok
+        }
+    }
+
+    let score: f64 = 0.45
+
+    // Open conjunctions / subordinators strongly indicate an UNFINISHED clause.
+    if is_open_connector(last) {
+        score = 0.08
+    } else if has_turkish_unfinished_gerund(last) {
+        score = 0.14
+    } else if has_turkish_finite_verb_suffix(last) {
+        score = 0.86
+    }
+
+    // Short conversational pause (~250..650ms) mid-clause creates a natural backchannel cue.
+    let pause_boost: f64 = if pause_ms >= 900 { 0.28 } else if pause_ms >= 500 { 0.12 } else { 0.0 }
+    let completion = std.f64.clamp(score + pause_boost, 0.0, 1.0)
+
+    let backchannel: f64 = if completion < 0.65 && pause_ms >= 220 && pause_ms <= 750 && parts.len() >= 3 {
+        0.82
+    } else if completion < 0.5 && trimmed.ends_with(",") {
+        0.75
+    } else {
+        0.15
+    }
+
+    SyntaxEstimate {
+        clause_completion: completion,
+        backchannel_cue: backchannel,
+    }
+}
+
+priv fn is_open_connector(w: str) -> bool {
+    w == "ve" || w == "ama" || w == "fakat" || w == "çünkü" || w == "eğer" || w == "ki" || w == "ancak" || w == "ya" || w == "and" || w == "but" || w == "because" || w == "if" || w == "that" || w == "or" || w == "while"
+}
+
+priv fn has_turkish_unfinished_gerund(w: str) -> bool {
+    w.ends_with("ip") || w.ends_with("ıp") || w.ends_with("up") || w.ends_with("üp") || w.ends_with("erek") || w.ends_with("arak") || w.ends_with("ken") || w.ends_with("ince") || w.ends_with("ınca")
+}
+
+priv fn has_turkish_finite_verb_suffix(w: str) -> bool {
+    w.ends_with("iyor") || w.ends_with("ıyor") || w.ends_with("uyor") || w.ends_with("üyor") || w.ends_with("tim") || w.ends_with("tım") || w.ends_with("dim") || w.ends_with("dım") || w.ends_with("dum") || w.ends_with("düm") || w.ends_with("di") || w.ends_with("dı") || w.ends_with("ti") || w.ends_with("tı") || w.ends_with("ecek") || w.ends_with("acak") || w.ends_with("miş") || w.ends_with("mış")
+}
