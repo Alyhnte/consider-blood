@@ -2,7 +2,7 @@
 
 **The [Blood](https://github.com/anomalyco/blood) language implementation of the [`consider`](https://github.com/Alyhnte/consider) hybrid cognitive memory & full-duplex 80 ms agent core.**
 
-Built natively for Blood `0.0.24`, leveraging Blood's compile-time ownership, **linear types**, **effect/service injection**, **built-in `std.hash.Blake3` + constant-time `std.crypto.ct_eq`**, and **native `std.Tape` property-based testing**:
+Built natively for Blood `0.0.25`, leveraging Blood's compile-time ownership, **linear types**, **effect/service injection**, **built-in `std.hash.Blake3` + constant-time `std.crypto.ct_eq`**, and **native `std.Tape` property-based testing**:
 
 - **Sealed Immutable Constitution (`constitution.blood`):** `ConstitutionalCore` stores all fields as `priv` with zero `mut` methods; `CognitiveCell.constitution` returns a read-only `view` that online learning can never mutate.
 - **True Linear Capability Tokens (`interlock.blood`):** `ApprovedAction` is a `pub linear struct` sealed to `consider_blood.interlock`—the Blood compiler rejects any code path that drops an authorized action without explicitly consuming it via `ApprovedAction.consume(move action)`, gated by single-use `BLAKE3(payload || nonce)`.
@@ -14,7 +14,7 @@ Built natively for Blood `0.0.24`, leveraging Blood's compile-time ownership, **
 
 ## Quickstart
 
-Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.24+`):
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`):
 
 ```bash
 # Type-check & lint (0 findings)
