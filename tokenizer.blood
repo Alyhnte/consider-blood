@@ -1,0 +1,418 @@
+namespace consider_blood.tokenizer
+
+// Multilingual Byte-Level `MorphBPE` tokenizer in pure Blood (TR & EN primary,
+// 100% lossless UTF-8 fallback across all scripts, zero `<UNK>`).
+//
+// Binary & `BLAKE3` JSON compatible 1:1 with Rust `cognitive-tokenizer` (`morphbpe-v1`).
+
+pub const TOKEN_PAD: u32 = 0
+pub const TOKEN_BOS: u32 = 1
+pub const TOKEN_EOS: u32 = 2
+pub const TOKEN_USER: u32 = 3
+pub const TOKEN_AGENT: u32 = 4
+pub const TOKEN_INNER_MONOLOGUE: u32 = 5
+pub const TOKEN_BACKCHANNEL: u32 = 6
+pub const TOKEN_EMERGENCY: u32 = 7
+pub const TOKEN_LANG_AUTO: u32 = 8
+pub const TOKEN_LANG_TR: u32 = 9
+pub const TOKEN_LANG_EN: u32 = 10
+pub const TOKEN_LANG_OTHER: u32 = 11
+pub const SPECIAL_COUNT: u32 = 12
+pub const BYTE_OFFSET: u32 = 12
+pub const MERGE_OFFSET: u32 = 268
+
+@derive(Copy, Eq, Show)
+pub struct MergeRule {
+    pub left: u32
+    pub right: u32
+    pub merged: u32
+}
+
+pub struct MorphBpeTokenizer {
+    priv vocab_size: u64
+    priv use_morph_constraints: bool
+    priv merges: Vec<MergeRule>
+    /// Map packed `(left << 32 | right) -> rank` (`0..merges.len()`).
+    priv merge_ranks: Map<u64, u64>
+    /// Token ID -> raw UTF-8 byte sequence (`0..vocab_size`).
+    priv token_bytes: Vec<Vec<u8>>
+}
+
+pub fn MorphBpeTokenizer.from_merges(
+    move merges: Vec<MergeRule>,
+    use_morph_constraints: bool,
+) -> MorphBpeTokenizer fails { consider_blood.error.CoreError } {
+    let vocab_size = MERGE_OFFSET.to_u64() + merges.len()
+    let token_bytes = Vec.with_capacity<Vec<u8>>(vocab_size)
+    // Special tokens 0..12 map to empty bytes during plain text decode.
+    for _ in 0..SPECIAL_COUNT.to_u64() {
+        token_bytes.push([])
+    }
+    // Single raw bytes 0..=255 -> IDs 12..268.
+    for b in 0..256 {
+        let single = Vec.with_capacity<u8>(1)
+        single.push(b.to_u8())
+        token_bytes.push(move single)
+    }
+
+    let merge_ranks = Map.new<u64, u64>()
+    for rank in 0..merges.len() {
+        let m = merges[rank]
+        let li = m.left.to_u64()
+        let ri = m.right.to_u64()
+        if li >= token_bytes.len() || ri >= token_bytes.len() {
+            fail .InvalidData { msg: "MorphBPE merge references unknown token ID" }
+        }
+        let lb = token_bytes.get_view(li)
+        let rb = token_bytes.get_view(ri)
+        let combined = Vec.with_capacity<u8>(8)
+        if lb is .Some(lv) {
+            for j in 0..lv.len() { combined.push(lv[j]) }
+        }
+        if rb is .Some(rv) {
+            for j in 0..rv.len() { combined.push(rv[j]) }
+        }
+        token_bytes.push(move combined)
+        let key = pack_pair(m.left, m.right)
+        merge_ranks.insert(key, rank)
+    }
+
+    MorphBpeTokenizer {
+        vocab_size,
+        use_morph_constraints,
+        merges,
+        merge_ranks,
+        token_bytes,
+    }
+}
+
+/// Trains a byte-level `MorphBPE` tokenizer on a multilingual UTF-8 corpus.
+pub fn MorphBpeTokenizer.train(
+    corpus: Vec<str>,
+    target_vocab_size: u64,
+    min_pair_freq: u64,
+    use_morph_constraints: bool,
+) -> MorphBpeTokenizer fails { consider_blood.error.CoreError } {
+    let max_merges = if target_vocab_size > MERGE_OFFSET.to_u64() {
+        target_vocab_size - MERGE_OFFSET.to_u64()
+    } else {
+        0
+    }
+
+    // Build initial byte-token sequences respecting whitespace & TR/EN morpheme boundaries.
+    let seqs = Vec.with_capacity<Vec<u32>>(corpus.len() * 4)
+    for ci in 0..corpus.len() {
+        let text = corpus[ci]
+        let chunks = pretokenize_chunks(text, use_morph_constraints)
+        for chi in 0..chunks.len() {
+            let chunk_bytes = std.bytes.of_str(chunks[chi])
+            if chunk_bytes.len() > 0 {
+                let seq = Vec.with_capacity<u32>(chunk_bytes.len())
+                for bi in 0..chunk_bytes.len() {
+                    seq.push(BYTE_OFFSET + chunk_bytes[bi].to_u32())
+                }
+                seqs.push(move seq)
+            }
+        }
+    }
+
+    let merges = Vec.with_capacity<MergeRule>(max_merges)
+    let next_id = MERGE_OFFSET
+
+    for _ in 0..max_merges {
+        let counts = Map.new<u64, u64>()
+        let best_key: u64 = 0
+        let best_count: u64 = 0
+
+        for si in 0..seqs.len() {
+            let sv = seqs.get_view(si)
+            if sv is .Some(seq) {
+                if seq.len() >= 2 {
+                    for j in 0..(seq.len() - 1) {
+                        let key = pack_pair(seq[j], seq[j + 1])
+                        let prev = counts.lookup(key) ?? 0
+                        let next_c = prev + 1
+                        counts.insert(key, next_c)
+                        if next_c > best_count || (next_c == best_count && key < best_key) {
+                            best_count = next_c
+                            best_key = key
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_count < min_pair_freq || best_count == 0 {
+            break
+        }
+        let left = (best_key >> 32).to_u32()
+        let right = (best_key & 4294967295u64).to_u32()
+        let merged = next_id
+        next_id += 1
+        merges.push(MergeRule { left, right, merged })
+
+        // Apply merge across all sequences in-place.
+        for si in 0..seqs.len() {
+            let seq = seqs.get_cloned(si)
+            if seq is .Some(s) {
+                seqs[si] = apply_pair_merge(s, left, right, merged)
+            }
+        }
+    }
+
+    MorphBpeTokenizer.from_merges(move merges, use_morph_constraints)?
+}
+
+pub fn MorphBpeTokenizer.vocab_size(tok: MorphBpeTokenizer) -> u64 {
+    tok.vocab_size
+}
+
+pub fn MorphBpeTokenizer.merge_count(tok: MorphBpeTokenizer) -> u64 {
+    tok.merges.len()
+}
+
+/// Encodes arbitrary UTF-8 text into `MorphBPE` token IDs (100% lossless, zero `<UNK>`).
+pub fn MorphBpeTokenizer.encode(tok: MorphBpeTokenizer, text: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len())
+    let chunks = pretokenize_chunks(text, false)
+    for ci in 0..chunks.len() {
+        let cb = std.bytes.of_str(chunks[ci])
+        let ids = Vec.with_capacity<u32>(cb.len())
+        for bi in 0..cb.len() {
+            ids.push(BYTE_OFFSET + cb[bi].to_u32())
+        }
+        loop () {
+            if ids.len() < 2 {
+                break
+            }
+            let best_rank: u64 = std.u64.MAX
+            let best_l: u32 = 0
+            let best_r: u32 = 0
+            let best_m: u32 = 0
+            let found = false
+            for j in 0..(ids.len() - 1) {
+                let key = pack_pair(ids[j], ids[j + 1])
+                if tok.merge_ranks.lookup(key) is .Some(rank) {
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_l = ids[j]
+                        best_r = ids[j + 1]
+                        best_m = tok.merges[rank].merged
+                        found = true
+                    }
+                }
+            }
+            if !found {
+                break
+            }
+            ids = apply_pair_merge(ids, best_l, best_r, best_m)
+        }
+        for j in 0..ids.len() {
+            out.push(ids[j])
+        }
+    }
+    out
+}
+
+/// Decodes token IDs back into a UTF-8 string (lossy-safe for single mid-codepoint tokens).
+pub fn MorphBpeTokenizer.decode(tok: MorphBpeTokenizer, ids: Vec<u32>) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(ids.len() * 2)
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        if id < tok.token_bytes.len() {
+            let tb = tok.token_bytes.get_view(id)
+            if tb is .Some(bv) {
+                for j in 0..bv.len() {
+                    bytes.push_byte(bv[j])
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Computes `BLAKE3` hex matching Rust `cognitive-tokenizer`'s `compute_merges_blake3`.
+pub fn MorphBpeTokenizer.compute_blake3_hex(tok: MorphBpeTokenizer) -> str {
+    compute_merges_blake3_hex(tok.vocab_size, tok.use_morph_constraints, tok.merges)
+}
+
+/// Saves a `BLAKE3`-signed `morphbpe-v1` JSON file compatible 1:1 with Rust `cognitive-tokenizer`.
+pub fn MorphBpeTokenizer.save_json_file(
+    tok: MorphBpeTokenizer,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("format_version", "morphbpe-v1")
+    w.field_u64("vocab_size", tok.vocab_size)
+    w.field_bool("use_morph_constraints", tok.use_morph_constraints)
+    w.key("merges")
+    w.begin_array()
+    for i in 0..tok.merges.len() {
+        let m = tok.merges[i]
+        w.begin_array()
+        w.u64(m.left.to_u64())
+        w.u64(m.right.to_u64())
+        w.u64(m.merged.to_u64())
+        w.end_array()
+    }
+    w.end_array()
+    w.field_str("blake3_hex", tok.compute_blake3_hex())
+    w.end_object()
+    let json = w.finish()
+    std.sys.Fs.write(path, std.bytes.of_str(json))?
+}
+
+/// Loads and `BLAKE3`-verifies a Rust- or Blood-generated `tokenizer.json`.
+pub fn MorphBpeTokenizer.load_json_file(
+    path: str,
+) -> MorphBpeTokenizer needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let bytes = std.sys.Fs.read(path)?
+    let root = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail .InvalidData { msg: "invalid tokenizer.json" }
+    }
+    let .Some(vs_v) = root.get_view("vocab_size") else {
+        fail .InvalidData { msg: "missing vocab_size in tokenizer.json" }
+    }
+    let .Some(vocab_size) = vs_v.as_u64() else {
+        fail .InvalidData { msg: "vocab_size must be u64" }
+    }
+    let .Some(mc_v) = root.get_view("use_morph_constraints") else {
+        fail .InvalidData { msg: "missing use_morph_constraints in tokenizer.json" }
+    }
+    let .Some(use_morph) = mc_v.as_bool() else {
+        fail .InvalidData { msg: "use_morph_constraints must be bool" }
+    }
+    let .Some(hx_v) = root.get_view("blake3_hex") else {
+        fail .InvalidData { msg: "missing blake3_hex in tokenizer.json" }
+    }
+    let .Some(stored_hex) = hx_v.as_str() else {
+        fail .InvalidData { msg: "blake3_hex must be string" }
+    }
+    let .Some(mv) = root.get_view("merges") else {
+        fail .InvalidData { msg: "missing merges in tokenizer.json" }
+    }
+
+    let merges = Vec.with_capacity<MergeRule>(mv.len())
+    for i in 0..mv.len() {
+        let .Some(pair) = mv.at_view(i) else {
+            fail .InvalidData { msg: "invalid merge entry" }
+        }
+        let .Some(lv) = pair.at_view(0) else { fail .InvalidData { msg: "missing merge left" } }
+        let .Some(rv) = pair.at_view(1) else { fail .InvalidData { msg: "missing merge right" } }
+        let .Some(nv) = pair.at_view(2) else { fail .InvalidData { msg: "missing merge new_id" } }
+        let .Some(l) = lv.as_u64() else { fail .InvalidData { msg: "merge left must be u64" } }
+        let .Some(r) = rv.as_u64() else { fail .InvalidData { msg: "merge right must be u64" } }
+        let .Some(n) = nv.as_u64() else { fail .InvalidData { msg: "merge new_id must be u64" } }
+        merges.push(MergeRule {
+            left: l.to_u32(),
+            right: r.to_u32(),
+            merged: n.to_u32(),
+        })
+    }
+
+    let computed = compute_merges_blake3_hex(vocab_size, use_morph, merges)
+    let c_bytes = std.bytes.of_str(computed)
+    let s_bytes = std.bytes.of_str(stored_hex.trim())
+    if c_bytes.len() != s_bytes.len() || !std.crypto.ct_eq(c_bytes, s_bytes) {
+        fail .ChecksumMismatch { msg: "tokenizer.json BLAKE3 integrity verification failed" }
+    }
+    MorphBpeTokenizer.from_merges(move merges, use_morph)?
+}
+
+priv fn pack_pair(left: u32, right: u32) -> u64 {
+    (left.to_u64() << 32) | right.to_u64()
+}
+
+priv fn apply_pair_merge(seq: Vec<u32>, left: u32, right: u32, new_id: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(seq.len())
+    let i: u64 = 0
+    loop () {
+        if i >= seq.len() {
+            break
+        }
+        if i + 1 < seq.len() && seq[i] == left && seq[i + 1] == right {
+            out.push(new_id)
+            i += 2
+        } else {
+            out.push(seq[i])
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn compute_merges_blake3_hex(
+    vocab_size: u64,
+    use_morph_constraints: bool,
+    merges: Vec<MergeRule>,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32 + merges.len() * 12)
+    buf.push_str("consider::morphbpe-v1")
+    buf.push_u64_le(vocab_size)
+    let flag: u8 = if use_morph_constraints { 1 } else { 0 }
+    buf.push_byte(flag)
+    for i in 0..merges.len() {
+        let m = merges[i]
+        buf.push_u32_le(m.left)
+        buf.push_u32_le(m.right)
+        buf.push_u32_le(m.merged)
+    }
+    let digest = std.hash.blake3(buf.view_of())
+    consider_blood.safetensors.digest_to_hex(digest)
+}
+
+/// Splits UTF-8 text into word / punctuation chunks preserving spaces verbatim.
+/// When `split_morph` is true (training time), separates common TR & EN suffix boundaries.
+priv fn pretokenize_chunks(text: str, split_morph: bool) -> Vec<str> {
+    let chunks = Vec.with_capacity<str>(16)
+    let bytes = std.bytes.of_str(text)
+    let cur = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    loop () {
+        if i >= bytes.len() {
+            break
+        }
+        let b = bytes[i]
+        let is_ascii_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 46u8 || b == 33u8 || b == 63u8 || b == 58u8 || b == 59u8
+        if is_ascii_sep {
+            if cur.len() > 0 {
+                let s = std.text.from_utf8_lossy(cur.view_of())
+                push_morpheme_pieces(mut chunks, move s, split_morph)
+                cur.clear()
+            }
+            let sep = std.bytes.Bytes.with_capacity(1)
+            sep.push_byte(b)
+            chunks.push(std.text.from_utf8_lossy(sep.view_of()))
+            i += 1
+        } else {
+            cur.push_byte(b)
+            i += 1
+        }
+    }
+    if cur.len() > 0 {
+        let s = std.text.from_utf8_lossy(cur.view_of())
+        push_morpheme_pieces(mut chunks, move s, split_morph)
+    }
+    chunks
+}
+
+priv fn push_morpheme_pieces(mut chunks: Vec<str>, move word: str, split_morph: bool) {
+    if !split_morph || word.len() < 5 {
+        chunks.push(move word)
+        return
+    }
+    // Common high-frequency Turkish & English agglutinative/derivational suffixes.
+    let suffixes = ["lar", "ler", "dan", "den", "tan", "ten", "ing", "tion", "ment", "ness", "ed", "ly"]
+    for si in 0..suffixes.len() {
+        let suf = suffixes[si]
+        if word.len() > suf.len() + 2 && word.ends_with(suf) {
+            let stem_len = word.len() - suf.len()
+            let wb = std.bytes.of_str(word)
+            chunks.push(std.text.from_utf8_lossy(wb[0..stem_len]))
+            chunks.push(std.text.from_utf8_lossy(wb[stem_len..wb.len()]))
+            return
+        }
+    }
+    chunks.push(move word)
+}

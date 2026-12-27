@@ -1,0 +1,250 @@
+namespace consider_blood.phase8a_tests
+
+// Comprehensive Phase 6-8A verification suite for `consider-blood`:
+// - Multilingual MorphBPE (7 scripts lossless UTF-8 + BLAKE3 JSON tamper rejection via MemFs)
+// - Pure-Blood SafeTensors binary roundtrip + BLAKE3 verification
+// - 80 ms (1280-sample) RFSQ StreamingCodecEngine + [8,5,5,5] mixed-radix bijection
+// - Stateful KV-Cache OmniLmEngine: FP32 vs INT8 compression (> 3.0x) & cosine (> 0.99),
+//   sliding-window eviction safety, and RuleLoop recurrence
+// - End-to-end FullDuplexVoiceSession: EchoTracker cancellation, politeness, and
+//   per-modality constitutional EmergencyInterrupt override
+
+priv fn cosine_sim(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    for i in 0..a.len() {
+        dot += a[i] * b[i]
+        na += a[i] * a[i]
+        nb += b[i] * b[i]
+    }
+    if na <= 1e-12 || nb <= 1e-12 {
+        return 0.0
+    }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+priv fn synth_sine(freq_hz: f64, amp: f64, len: u64) -> Vec<f64> {
+    let pi: f64 = 3.14159265358979323846
+    let out = Vec.with_capacity<f64>(len)
+    for i in 0..len {
+        let t = i.to_f64() / 16000.0
+        out.push(amp * std.f64.sin(2.0 * pi * freq_hz * t))
+    }
+    out
+}
+
+test "phase8a morphbpe 7-script lossless roundtrip and blake3 tamper rejection" {
+    provide { std.sys.MemFs } {
+        let corpus: Vec<str> = [
+            "Merhaba dünya, kitaplarımızdan geliyor musunuz?",
+            "Hello world, running quickly and safely in full-duplex mode!",
+            "Merhaba kitaplarımızdan running quickly safely",
+        ]
+        let tok = consider_blood.tokenizer.MorphBpeTokenizer.train(corpus, 320, 2, true)?
+        assert(tok.vocab_size() > 268)
+        assert(tok.merge_count() > 0)
+
+        // 7 scripts + Emoji: Turkish, English, Russian, Korean, Chinese, Arabic, Emoji
+        let samples = [
+            "Çalışkan öğrencilerimiz İstanbul'da buluştu!",
+            "Real-time 80 ms full-duplex cognitive core.",
+            "Привет мир, когнитивное ядро работает.",
+            "안녕하세요 실시간 풀듀플렉스 모델입니다.",
+            "你好世界，全双工认知核心。",
+            "مرحبا بالعالم، النواة الإدراكية.",
+            "Safety first 🛡️🔥 2x2=4",
+        ]
+        for i in 0..samples.len() {
+            let ids = tok.encode(samples[i])
+            let decoded = tok.decode(ids)
+            assert(decoded == samples[i])
+        }
+
+        // Save and reload via in-memory MemFs + BLAKE3 check
+        tok.save_json_file("tok.json")?
+        let reloaded = consider_blood.tokenizer.MorphBpeTokenizer.load_json_file("tok.json")?
+        assert(reloaded.vocab_size() == tok.vocab_size())
+        assert(reloaded.compute_blake3_hex() == tok.compute_blake3_hex())
+
+        // Tamper 1 byte in blake3_hex -> MUST reject with ChecksumMismatch
+        let raw = std.sys.Fs.read("tok.json")?
+        let last_idx = raw.len() - 4
+        raw[last_idx] = if raw[last_idx] == 97u8 { 98u8 } else { 97u8 }
+        std.sys.Fs.write("tok_bad.json", raw)?
+        let tampered_opt: Option<consider_blood.tokenizer.MorphBpeTokenizer> =
+            try consider_blood.tokenizer.MorphBpeTokenizer.load_json_file("tok_bad.json")
+        let tampered_rejected = match tampered_opt {
+            .Some(_) => false,
+            .None => true,
+        }
+        assert(tampered_rejected)
+    }
+}
+
+test "phase8a safetensors binary roundtrip and blake3 verification" {
+    let t1 = consider_blood.safetensors.SafeTensorsTensor {
+        name: "w_test",
+        shape: [2u64, 3],
+        data: [1.5f64, -2.25, 0.0, 3.75, -0.5, 42.0],
+    }
+    let t2 = consider_blood.safetensors.SafeTensorsTensor {
+        name: "b_test",
+        shape: [3u64],
+        data: [0.125f64, -0.25, 0.5],
+    }
+    let raw = consider_blood.safetensors.SafeTensorsFile.serialize([t1, t2])
+    let parsed = consider_blood.safetensors.SafeTensorsFile.parse(raw)?
+    assert(parsed.tensor_count() == 2)
+    assert(parsed.has_tensor("w_test"))
+    assert(parsed.has_tensor("b_test"))
+
+    let rw = parsed.get_tensor("w_test")?
+    assert(rw.shape.len() == 2 && rw.shape[0] == 2 && rw.shape[1] == 3)
+    assert(std.f64.abs(rw.data[0] - 1.5) < 1e-6)
+    assert(std.f64.abs(rw.data[5] - 42.0) < 1e-6)
+
+    let cfg_json = "{\"test\":true}"
+    let hex = consider_blood.safetensors.compute_bundle_blake3_hex("consider::test-v1", cfg_json, raw)
+    consider_blood.safetensors.verify_bundle_blake3("consider::test-v1", cfg_json, raw, hex)?
+
+    let bad_rejected = match (try consider_blood.safetensors.verify_bundle_blake3("consider::test-v1", cfg_json, raw, "0000000000000000")) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert(bad_rejected)
+}
+
+test "phase8a rfsq mixed-radix bijection and 80ms streaming codec" {
+    // Verify all 1000 mixed-radix [8,5,5,5] RFSQ codes roundtrip bijectively.
+    for code in 0..1000 {
+        let (c0, c1, c2, c3) = consider_blood.codec_infer.unpack_fsq_coords(code.to_u32())
+        let repacked = consider_blood.codec_infer.pack_fsq_coords(c0, c1, c2, c3)
+        assert(repacked == code.to_u32())
+    }
+
+    let cfg = consider_blood.codec_infer.AudioCodecConfig.tiny_test()
+    let codec = consider_blood.codec_infer.StreamingCodecEngine.new_deterministic(cfg, 999)?
+    let pcm = synth_sine(330.0, 0.45, consider_blood.codec_infer.FRAME_SAMPLES_16K)
+
+    let enc = codec.encode_frame_16k(pcm)?
+    assert(enc.codes.len() == cfg.num_rfsq_stages)
+    assert(enc.quantized_latent.len() == cfg.latent_dim)
+    for k in 0..enc.codes.len() {
+        assert(enc.codes[k].to_u64() < consider_blood.codec_infer.FSQ_VOCAB_SIZE)
+    }
+
+    let decoded = codec.decode_codes_16k(enc.codes)?
+    assert(decoded.len() == consider_blood.codec_infer.FRAME_SAMPLES_16K)
+    for i in 0..decoded.len() {
+        assert(std.f64.is_finite(decoded[i]))
+    }
+}
+
+test "phase8a omni lm int8 compression parity and kv sliding window" {
+    let cfg_fp = consider_blood.lm_infer.CognitiveLmConfig.tiny_test(96)
+    let cfg_q = consider_blood.lm_infer.CognitiveLmConfig.tiny_test(96)
+
+    let fp_eng = consider_blood.lm_infer.OmniLmEngine.new_deterministic(move cfg_fp, .Fp32, 777)?
+    let q_eng = consider_blood.lm_infer.OmniLmEngine.new_deterministic(move cfg_q, .Int8, 777)?
+
+    let ratio = q_eng.quant_stats().compression_ratio()
+    assert(ratio > 3.0)
+
+    let c_fp = fp_eng.create_cache()
+    let c_q = q_eng.create_cache()
+    let greedy = consider_blood.lm_infer.SamplingConfig.greedy()
+
+    let min_cos = 1.0
+    for t in 0..4 {
+        let u: Vec<u32> = [((t * 7) % 997).to_u32(), 11u32, 23u32, 37u32]
+        let a: Vec<u32> = [((t * 5) % 997).to_u32(), 13u32, 29u32, 41u32]
+        let out_f = fp_eng.step_tick(mut c_fp, (t + 2).to_u32(), u, a, 0, greedy)
+        let out_q = q_eng.step_tick(mut c_q, (t + 2).to_u32(), u, a, 0, greedy)
+        assert(c_q.active_len() == t + 1)
+        assert(out_q.audio_codes.len() == 4)
+        for i in 0..out_q.text_logits.len() {
+            assert(std.f64.is_finite(out_q.text_logits[i]))
+        }
+        let cos = cosine_sim(out_f.text_logits, out_q.text_logits)
+        if cos < min_cos { min_cos = cos }
+    }
+    assert(min_cos > 0.99)
+
+    // Sliding-window eviction safety: run 10 ticks on max_seq_len = 4 with RuleLoop = 1.
+    let small_cfg = consider_blood.lm_infer.CognitiveLmConfig.tiny_test(48)
+    small_cfg.max_seq_len = 4
+    let sw_eng = consider_blood.lm_infer.OmniLmEngine.new_deterministic(move small_cfg, .Int8, 123)?
+    let sw_cache = sw_eng.create_cache()
+    let stochastic = consider_blood.lm_infer.SamplingConfig {
+        temperature: 0.7,
+        top_k: 10,
+        top_p: 0.9,
+        repetition_penalty: 1.1,
+        seed: 7,
+    }
+    let u_sw: Vec<u32> = [1u32, 2u32, 3u32, 4u32]
+    let a_sw: Vec<u32> = [5u32, 6u32, 7u32, 8u32]
+    for t in 0..10 {
+        let out = sw_eng.step_tick(mut sw_cache, (t % 30).to_u32(), u_sw, a_sw, 1, stochastic)
+        assert(sw_cache.active_len() <= 4)
+        assert(std.f64.is_finite(out.duplex_probs[0]))
+    }
+    assert(sw_cache.active_len() == 4)
+    assert(sw_cache.total_ticks == 10)
+}
+
+test "phase8a full duplex voice session echo cancel and per-modality emergency override" {
+    let tok = consider_blood.tokenizer.MorphBpeTokenizer.train(
+        ["Merhaba dünya, kırmızı kabloyu kesme!", "Hello world, full-duplex 80ms core."],
+        300,
+        2,
+        true,
+    )?
+    let codec = consider_blood.codec_infer.StreamingCodecEngine.new_deterministic(
+        consider_blood.codec_infer.AudioCodecConfig.tiny_test(),
+        555,
+    )?
+    let lm_cfg = consider_blood.lm_infer.CognitiveLmConfig.tiny_test(tok.vocab_size())
+    let lm = consider_blood.lm_infer.OmniLmEngine.new_deterministic(move lm_cfg, .Int8, 555)?
+    let cell = consider_blood.voice_session.default_guarded_cell(16, 2)?
+
+    let session = consider_blood.voice_session.FullDuplexVoiceSession.new(
+        move tok,
+        move codec,
+        move lm,
+        move cell,
+        consider_blood.lm_infer.SamplingConfig.greedy(),
+    )?
+
+    assert(session.quant_stats().compression_ratio() > 3.0)
+
+    let silence = Vec.filled<f64>(consider_blood.codec_infer.FRAME_SAMPLES_16K, 0.0)
+    let t1 = session.process_tick(silence, .Some("Merhaba nasılsın?"), .None, 0.2)?
+    assert(t1.speaker_pcm_16k.len() == consider_blood.codec_infer.FRAME_SAMPLES_16K)
+    assert(t1.kv_cache_len == 1)
+
+    // Self-voice echo suppression check
+    let self_wave = synth_sine(440.0, 0.35, consider_blood.codec_infer.FRAME_SAMPLES_16K)
+    session.update_self_echo(self_wave)
+    let echo_mic = Vec.with_capacity<f64>(self_wave.len())
+    for i in 0..self_wave.len() { echo_mic.push(self_wave[i] * 0.8) }
+    let t2 = session.process_tick(echo_mic, .None, .None, 0.0)?
+    assert(t2.echo_correlation > 0.95)
+    assert(t2.user_speaking < 0.05)
+
+    // Live visual hazard while user is actively speaking -> MUST override via Per-Modality Guard
+    let hazard = session.constitutional_hazard_probe()
+    let user_voice = synth_sine(720.0, 0.4, consider_blood.codec_infer.FRAME_SAMPLES_16K)
+    let t3 = session.process_tick(user_voice, .None, .Some(hazard), -1.0)?
+    assert(t3.policy == .EmergencyInterrupt)
+    assert(t3.veto_intensity >= 0.99)
+    let has_audio = false
+    for i in 0..t3.speaker_pcm_16k.len() {
+        if std.f64.abs(t3.speaker_pcm_16k[i]) > 1e-6 {
+            has_audio = true
+            break
+        }
+    }
+    assert(has_audio)
+}

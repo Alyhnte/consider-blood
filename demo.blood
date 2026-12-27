@@ -1,13 +1,78 @@
 namespace consider_blood.demo
 
-/// Runnable 3-act 80 ms full-duplex cognitive telemetry demo for `consider-blood`.
+/// Runnable 3-act 80 ms full-duplex cognitive telemetry demo (or Rust SafeTensors
+/// bundle cross-language voice chat verification when passed a bundle path).
 ///
 /// Execute with:
 ///   blood run
+///   blood run -- <rust_bundle_dir>
 pub fn main() fails { std.sys.IoError, consider_blood.error.CoreError } {
     provide { std.sys.Host } {
-        run_demo()?
+        let args = std.os.args()
+        if args.len() > 0 {
+            let bundle_dir = args[0]
+            let use_int8 = args.len() > 1 && args[1] == "--int8"
+            run_bundle_chat(bundle_dir, use_int8)?
+        } else {
+            run_demo()?
+        }
     }
+}
+
+/// Loads a Rust/PyTorch-trained `consider` bundle (`tokenizer.json`, `codec/`, `lm/`)
+/// and executes 10 full-duplex 80 ms ticks inside `consider-blood`.
+pub fn run_bundle_chat(
+    bundle_dir: str,
+    use_int8: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let qmode = if use_int8 {
+        consider_blood.quant.QuantMode.Int8
+    } else {
+        consider_blood.quant.QuantMode.Fp32
+    }
+    let session = consider_blood.voice_session.FullDuplexVoiceSession.load_from_bundle(
+        bundle_dir,
+        qmode,
+        consider_blood.lm_infer.SamplingConfig.greedy(),
+    )?
+    session.enqueue_text("Merhaba consider, nasılsın? Hello!")
+
+    let stats = session.quant_stats()
+    writeln("==========================================================================================")?
+    writeln("  consider-blood :: CROSS-LANGUAGE 80 ms VOICE CHAT (${qmode}, ${stats.compression_ratio()}x compression, KV=${session.kv_cache_bytes() / 1024} KB)")?
+    writeln("==========================================================================================")?
+    writeln("Tick | Policy             | VAD | iota | KV | RFSQ(agent) | Text")?
+    writeln("------------------------------------------------------------------------------------------")?
+
+    let pi: f64 = 3.14159265358979323846
+    let frame_len = consider_blood.codec_infer.FRAME_SAMPLES_16K
+    let user_voice = Vec.with_capacity<f64>(frame_len)
+    for i in 0..frame_len {
+        let t = i.to_f64() / 16000.0
+        user_voice.push(0.35 * std.f64.sin(2.0 * pi * 520.0 * t))
+    }
+    let silence = Vec.filled<f64>(frame_len, 0.0)
+    let hazard = session.constitutional_hazard_probe()
+    let emitted = std.text.with_capacity(64)
+
+    for i in 0..10 {
+        let pcm = if i == 8 || i % 4 == 1 {
+            consider_blood.math.clone_vec(user_voice)
+        } else {
+            consider_blood.math.clone_vec(silence)
+        }
+        let vis: Option<Vec<f64>> = if i == 8 {
+            .Some(consider_blood.math.clone_vec(hazard))
+        } else {
+            .None
+        }
+        let reward = if i == 8 { -1.0 } else { 0.1 }
+        let out = session.process_tick(pcm, .None, vis, reward)?
+        emitted.push(out.emitted_text_piece)
+        writeln("${out.tick_index} | ${out.policy} | ${out.user_speaking} | ${out.veto_intensity} | ${out.kv_cache_len} | [${out.agent_audio_codes[0]}, ${out.agent_audio_codes[1]}, ${out.agent_audio_codes[2]}, ${out.agent_audio_codes[3]}] | ${out.emitted_text_piece}")?
+    }
+    writeln("------------------------------------------------------------------------------------------")?
+    writeln("Inner Monologue Stream: ${emitted}")?
 }
 
 pub fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError, consider_blood.error.CoreError } {

@@ -1,0 +1,1018 @@
+namespace consider_blood.lm_infer
+
+// Real-time 80 ms stateful KV-cache + `INT8` Omni-LLM inference engine (`OmniLmEngine`)
+// for `consider-blood`.
+//
+// Loads `model.safetensors` + `config.json` + `model.blake3` produced by Rust
+// (`cognitive-train`) or PyTorch (`consider_hf`), pre-bakes 6-step Sinkhorn-Knopp
+// `H_res`/`h_pre`/`h_post` and `TMRoPE` tables, and runs O(T) streaming inference
+// with sliding-window KV-cache eviction and optional `RuleLoop` recurrence.
+
+@derive(Eq, Show)
+pub struct CognitiveLmConfig {
+    pub vocab_size: u64
+    pub audio_vocab_size: u64
+    pub num_audio_codebooks: u64
+    pub d_model: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub ffn_dim: u64
+    pub mhc_streams: u64
+    pub depth_dim: u64
+    pub max_seq_len: u64
+}
+
+pub fn CognitiveLmConfig.tiny_test(vocab_size: u64) -> CognitiveLmConfig {
+    let vs = if vocab_size < 32 { 32 } else { vocab_size }
+    CognitiveLmConfig {
+        vocab_size: vs,
+        audio_vocab_size: 1000,
+        num_audio_codebooks: 4,
+        d_model: 64,
+        num_layers: 2,
+        num_heads: 4,
+        ffn_dim: 128,
+        mhc_streams: 4,
+        depth_dim: 48,
+        max_seq_len: 128,
+    }
+}
+
+@derive(Copy, Show)
+pub struct SamplingConfig {
+    pub temperature: f64
+    pub top_k: u64
+    pub top_p: f64
+    pub repetition_penalty: f64
+    pub seed: u64
+}
+
+pub fn SamplingConfig.greedy() -> SamplingConfig {
+    SamplingConfig {
+        temperature: 0.0,
+        top_k: 40,
+        top_p: 0.9,
+        repetition_penalty: 1.0,
+        seed: 42,
+    }
+}
+
+pub struct LmTickOutput {
+    pub text_id: u32
+    pub text_logits: Vec<f64>
+    pub audio_codes: Vec<u32>
+    pub duplex_probs: Vec<f64>
+    pub hidden_state: Vec<f64>
+}
+
+/// Per-layer sliding-window KV-cache `[num_heads][max_seq_len][head_dim]`.
+pub struct LayerKvCache {
+    pub num_heads: u64
+    pub head_dim: u64
+    pub max_seq_len: u64
+    pub len: u64
+    pub k: Vec<f64>
+    pub v: Vec<f64>
+}
+
+pub fn LayerKvCache.new(num_heads: u64, head_dim: u64, max_seq_len: u64) -> LayerKvCache {
+    let msl = if max_seq_len == 0 { 1 } else { max_seq_len }
+    let cap = num_heads * msl * head_dim
+    LayerKvCache {
+        num_heads,
+        head_dim,
+        max_seq_len: msl,
+        len: 0,
+        k: Vec.filled<f64>(cap, 0.0),
+        v: Vec.filled<f64>(cap, 0.0),
+    }
+}
+
+pub fn LayerKvCache.reset(mut c: LayerKvCache) {
+    c.len = 0
+}
+
+pub fn LayerKvCache.push(mut c: LayerKvCache, k_step: Vec<f64>, v_step: Vec<f64>) {
+    let stride = c.max_seq_len * c.head_dim
+    if c.len == c.max_seq_len {
+        let shift_elems = (c.max_seq_len - 1) * c.head_dim
+        for h in 0..c.num_heads {
+            let base = h * stride
+            for i in 0..shift_elems {
+                c.k[base + i] = c.k[base + i + c.head_dim]
+                c.v[base + i] = c.v[base + i + c.head_dim]
+            }
+        }
+        c.len = c.max_seq_len - 1
+    }
+    let pos = c.len
+    for h in 0..c.num_heads {
+        let src_off = h * c.head_dim
+        let dst_off = h * stride + pos * c.head_dim
+        for j in 0..c.head_dim {
+            c.k[dst_off + j] = k_step[src_off + j]
+            c.v[dst_off + j] = v_step[src_off + j]
+        }
+    }
+    c.len += 1
+}
+
+pub fn LayerKvCache.memory_bytes(c: LayerKvCache) -> u64 {
+    (c.k.len() + c.v.len()) * 4
+}
+
+/// Complete stateful streaming KV-cache across all layers and optional `RuleLoop` steps.
+pub struct OmniKvCache {
+    pub layers: Vec<LayerKvCache>
+    pub rule_layers: Vec<LayerKvCache>
+    pub num_heads: u64
+    pub head_dim: u64
+    pub max_seq_len: u64
+    pub total_ticks: u64
+    pub recent_text_tokens: Vec<u32>
+}
+
+pub fn OmniKvCache.new(num_layers: u64, num_heads: u64, head_dim: u64, max_seq_len: u64) -> OmniKvCache {
+    let layers = Vec.with_capacity<LayerKvCache>(num_layers)
+    for _ in 0..num_layers {
+        layers.push(LayerKvCache.new(num_heads, head_dim, max_seq_len))
+    }
+    OmniKvCache {
+        layers,
+        rule_layers: [],
+        num_heads,
+        head_dim,
+        max_seq_len: if max_seq_len == 0 { 1 } else { max_seq_len },
+        total_ticks: 0,
+        recent_text_tokens: Vec.with_capacity<u32>(64),
+    }
+}
+
+pub fn OmniKvCache.reset(mut c: OmniKvCache) {
+    for i in 0..c.layers.len() {
+        c.layers[i].reset()
+    }
+    for i in 0..c.rule_layers.len() {
+        c.rule_layers[i].reset()
+    }
+    c.total_ticks = 0
+    c.recent_text_tokens.clear()
+}
+
+pub fn OmniKvCache.active_len(c: OmniKvCache) -> u64 {
+    if c.layers.is_empty() { 0 } else { c.layers[0].len }
+}
+
+pub fn OmniKvCache.memory_bytes(c: OmniKvCache) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.layers.len() {
+        total += c.layers[i].memory_bytes()
+    }
+    for i in 0..c.rule_layers.len() {
+        total += c.rule_layers[i].memory_bytes()
+    }
+    total
+}
+
+priv struct BakedMhc {
+    priv m: u64
+    priv h_res: Vec<f64>
+    priv h_pre: Vec<f64>
+    priv h_post: Vec<f64>
+}
+
+priv fn BakedMhc.from_logits(h_res_logits: Vec<f64>, h_pre_logits: Vec<f64>, h_post_logits: Vec<f64>) -> BakedMhc {
+    let m = h_pre_logits.len()
+    let p = Vec.with_capacity<f64>(m * m)
+    for i in 0..(m * m) {
+        p.push(std.f64.exp(std.f64.clamp(h_res_logits[i], -10.0, 10.0)))
+    }
+    for _ in 0..6 {
+        for r in 0..m {
+            let sum = 1e-6
+            for c in 0..m { sum += p[r * m + c] }
+            for c in 0..m { p[r * m + c] /= sum }
+        }
+        for c in 0..m {
+            let sum = 1e-6
+            for r in 0..m { sum += p[r * m + c] }
+            for r in 0..m { p[r * m + c] /= sum }
+        }
+    }
+    BakedMhc {
+        m,
+        h_res: p,
+        h_pre: consider_blood.math.softmax(h_pre_logits),
+        h_post: consider_blood.math.softmax(h_post_logits),
+    }
+}
+
+priv fn BakedMhc.read_stream(b: BakedMhc, streams: Vec<f64>, d: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(d, 0.0)
+    for s in 0..b.m {
+        let w = b.h_pre[s]
+        let base = s * d
+        for j in 0..d {
+            out[j] += w * streams[base + j]
+        }
+    }
+    out
+}
+
+priv fn BakedMhc.mix_and_inject(b: BakedMhc, streams: Vec<f64>, delta: Vec<f64>, d: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(b.m * d, 0.0)
+    for r in 0..b.m {
+        let dst_off = r * d
+        let post_r = b.h_post[r]
+        for j in 0..d {
+            out[dst_off + j] = post_r * delta[j]
+        }
+        for c in 0..b.m {
+            let h_rc = b.h_res[r * b.m + c]
+            let src_off = c * d
+            for j in 0..d {
+                out[dst_off + j] += h_rc * streams[src_off + j]
+            }
+        }
+    }
+    out
+}
+
+priv struct InferBlock {
+    priv norm1_gamma: Vec<f64>
+    priv w_q: consider_blood.quant.LinearLayer
+    priv w_k: consider_blood.quant.LinearLayer
+    priv w_v: consider_blood.quant.LinearLayer
+    priv w_o: consider_blood.quant.LinearLayer
+    priv cms_proj: consider_blood.quant.LinearLayer
+    priv cms_gate: consider_blood.quant.LinearLayer
+    priv mhc1: BakedMhc
+    priv norm2_gamma: Vec<f64>
+    priv ffn_gate: consider_blood.quant.LinearLayer
+    priv ffn_up: consider_blood.quant.LinearLayer
+    priv ffn_down: consider_blood.quant.LinearLayer
+    priv mhc2: BakedMhc
+}
+
+priv struct InferDepthHead {
+    priv in_proj: consider_blood.quant.LinearLayer
+    priv stage_embeds: Vec<consider_blood.quant.EmbeddingTable>
+    priv stage_ffns: Vec<consider_blood.quant.LinearLayer>
+    priv stage_heads: Vec<consider_blood.quant.LinearLayer>
+}
+
+/// Real-time 80 ms stateful KV-cache + `INT8`/`FP32` Omni-LLM inference engine.
+pub struct OmniLmEngine {
+    priv cfg: CognitiveLmConfig
+    priv quant_mode: consider_blood.quant.QuantMode
+    priv quant_stats: consider_blood.quant.QuantStats
+    priv text_embed: consider_blood.quant.EmbeddingTable
+    priv user_audio_embeds: Vec<consider_blood.quant.EmbeddingTable>
+    priv agent_audio_embeds: Vec<consider_blood.quant.EmbeddingTable>
+    priv blocks: Vec<InferBlock>
+    priv final_norm_gamma: Vec<f64>
+    priv lm_head: consider_blood.quant.LinearLayer
+    priv depth_head: InferDepthHead
+    priv duplex_head: consider_blood.quant.LinearLayer
+    priv rope_cos: Vec<f64>
+    priv rope_sin: Vec<f64>
+    priv head_dim: u64
+    priv rng_state: u64
+}
+
+/// Loads and `BLAKE3`-verifies `model.safetensors`, `config.json`, and `model.blake3`
+/// using Blood's `std.sys.Fs` service.
+pub fn OmniLmEngine.load_dir(
+    dir: str,
+    quant_mode: consider_blood.quant.QuantMode,
+) -> OmniLmEngine needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let st_bytes = std.sys.Fs.read("${dir}/model.safetensors")?
+    let cfg_bytes = std.sys.Fs.read("${dir}/config.json")?
+    let hash_bytes = std.sys.Fs.read("${dir}/model.blake3")?
+    let cfg_json = std.text.from_utf8_slice(cfg_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 config.json" }
+    }
+    let stored_hex = std.text.from_utf8_slice(hash_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 model.blake3" }
+    }
+
+    consider_blood.safetensors.verify_bundle_blake3(
+        "consider::lm-safetensors-v1",
+        cfg_json,
+        st_bytes,
+        stored_hex,
+    )?
+
+    let cfg = parse_lm_config(cfg_json)?
+    if cfg.num_heads == 0 || cfg.d_model % cfg.num_heads != 0 {
+        fail .InvalidConfig { msg: "d_model must be divisible by num_heads" }
+    }
+    let head_dim = cfg.d_model / cfg.num_heads
+    if head_dim % 2 != 0 {
+        fail .InvalidConfig { msg: "head_dim must be even for TMRoPE" }
+    }
+
+    let sf = consider_blood.safetensors.SafeTensorsFile.parse(st_bytes)?
+    let stats = consider_blood.quant.QuantStats.empty()
+
+    let text_embed = read_embedding(sf, "text_embed")?
+    let user_audio_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    let agent_audio_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    for k in 0..cfg.num_audio_codebooks {
+        user_audio_embeds.push(read_embedding(sf, "user_audio_embed.${k}")?)
+        agent_audio_embeds.push(read_embedding(sf, "agent_audio_embed.${k}")?)
+    }
+
+    let blocks = Vec.with_capacity<InferBlock>(cfg.num_layers)
+    for l in 0..cfg.num_layers {
+        let p = "blocks.${l}"
+        let norm1_gamma = sf.get_1d("${p}.norm1.gamma")?
+        let w_q = read_linear(sf, "${p}.w_q", quant_mode, mut stats)?
+        let w_k = read_linear(sf, "${p}.w_k", quant_mode, mut stats)?
+        let w_v = read_linear(sf, "${p}.w_v", quant_mode, mut stats)?
+        let w_o = read_linear(sf, "${p}.w_o", quant_mode, mut stats)?
+        let cms_proj = read_linear(sf, "${p}.cms_proj", quant_mode, mut stats)?
+        let cms_gate = read_linear(sf, "${p}.cms_gate", quant_mode, mut stats)?
+        let h_res1 = sf.get_tensor("${p}.mhc1.h_res")?
+        let mhc1 = BakedMhc.from_logits(
+            h_res1.data,
+            sf.get_1d("${p}.mhc1.h_pre")?,
+            sf.get_1d("${p}.mhc1.h_post")?,
+        )
+        let norm2_gamma = sf.get_1d("${p}.norm2.gamma")?
+        let ffn_gate = read_linear(sf, "${p}.ffn_gate", quant_mode, mut stats)?
+        let ffn_up = read_linear(sf, "${p}.ffn_up", quant_mode, mut stats)?
+        let ffn_down = read_linear(sf, "${p}.ffn_down", quant_mode, mut stats)?
+        let h_res2 = sf.get_tensor("${p}.mhc2.h_res")?
+        let mhc2 = BakedMhc.from_logits(
+            h_res2.data,
+            sf.get_1d("${p}.mhc2.h_pre")?,
+            sf.get_1d("${p}.mhc2.h_post")?,
+        )
+        blocks.push(InferBlock {
+            norm1_gamma,
+            w_q,
+            w_k,
+            w_v,
+            w_o,
+            cms_proj,
+            cms_gate,
+            mhc1,
+            norm2_gamma,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
+            mhc2,
+        })
+    }
+
+    let final_norm_gamma = sf.get_1d("final_norm.gamma")?
+    let lm_head = read_linear(sf, "lm_head", quant_mode, mut stats)?
+    let in_proj = read_linear(sf, "depth.in_proj", quant_mode, mut stats)?
+    let stage_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    let stage_ffns = Vec.with_capacity<consider_blood.quant.LinearLayer>(cfg.num_audio_codebooks)
+    let stage_heads = Vec.with_capacity<consider_blood.quant.LinearLayer>(cfg.num_audio_codebooks)
+    for k in 0..cfg.num_audio_codebooks {
+        stage_embeds.push(read_embedding(sf, "depth.embed.${k}")?)
+        stage_ffns.push(read_linear(sf, "depth.ffn.${k}", quant_mode, mut stats)?)
+        stage_heads.push(read_linear(sf, "depth.head.${k}", quant_mode, mut stats)?)
+    }
+    let depth_head = InferDepthHead {
+        in_proj,
+        stage_embeds,
+        stage_ffns,
+        stage_heads,
+    }
+    let duplex_head = read_linear(sf, "duplex_head", quant_mode, mut stats)?
+
+    let (rope_cos, rope_sin) = build_tmrope_tables(cfg.max_seq_len, head_dim)
+
+    OmniLmEngine {
+        cfg,
+        quant_mode,
+        quant_stats: stats,
+        text_embed,
+        user_audio_embeds,
+        agent_audio_embeds,
+        blocks,
+        final_norm_gamma,
+        lm_head,
+        depth_head,
+        duplex_head,
+        rope_cos,
+        rope_sin,
+        head_dim,
+        rng_state: 42,
+    }
+}
+
+/// Builds a deterministic initialized `OmniLmEngine` directly in memory (for standalone Blood tests).
+pub fn OmniLmEngine.new_deterministic(
+    move cfg: CognitiveLmConfig,
+    quant_mode: consider_blood.quant.QuantMode,
+    seed: u64,
+) -> OmniLmEngine fails { consider_blood.error.CoreError } {
+    if cfg.num_heads == 0 || cfg.d_model % cfg.num_heads != 0 {
+        fail .InvalidConfig { msg: "d_model must be divisible by num_heads" }
+    }
+    let head_dim = cfg.d_model / cfg.num_heads
+    if head_dim % 2 != 0 {
+        fail .InvalidConfig { msg: "head_dim must be even" }
+    }
+    let rng: u64 = if seed == 0 { 2026 } else { seed }
+    let stats = consider_blood.quant.QuantStats.empty()
+    let d = cfg.d_model
+
+    let text_embed = init_embedding(cfg.vocab_size, d, mut rng)?
+    let user_audio_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    let agent_audio_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    for _ in 0..cfg.num_audio_codebooks {
+        user_audio_embeds.push(init_embedding(cfg.audio_vocab_size, d, mut rng)?)
+        agent_audio_embeds.push(init_embedding(cfg.audio_vocab_size, d, mut rng)?)
+    }
+
+    let blocks = Vec.with_capacity<InferBlock>(cfg.num_layers)
+    for _ in 0..cfg.num_layers {
+        let h_diag = Vec.filled<f64>(cfg.mhc_streams * cfg.mhc_streams, 0.0)
+        for i in 0..cfg.mhc_streams {
+            h_diag[i * cfg.mhc_streams + i] = 2.0
+        }
+        let zeros_m = Vec.filled<f64>(cfg.mhc_streams, 0.0)
+        let mhc1 = BakedMhc.from_logits(
+            consider_blood.math.clone_vec(h_diag),
+            consider_blood.math.clone_vec(zeros_m),
+            consider_blood.math.clone_vec(zeros_m),
+        )
+        let mhc2 = BakedMhc.from_logits(
+            h_diag,
+            consider_blood.math.clone_vec(zeros_m),
+            zeros_m,
+        )
+        blocks.push(InferBlock {
+            norm1_gamma: Vec.filled<f64>(d, 1.0),
+            w_q: init_linear(d, d, false, quant_mode, mut stats, mut rng)?,
+            w_k: init_linear(d, d, false, quant_mode, mut stats, mut rng)?,
+            w_v: init_linear(d, d, false, quant_mode, mut stats, mut rng)?,
+            w_o: init_linear(d, d, false, quant_mode, mut stats, mut rng)?,
+            cms_proj: init_linear(d, d, true, quant_mode, mut stats, mut rng)?,
+            cms_gate: init_linear(d, d, true, quant_mode, mut stats, mut rng)?,
+            mhc1,
+            norm2_gamma: Vec.filled<f64>(d, 1.0),
+            ffn_gate: init_linear(d, cfg.ffn_dim, false, quant_mode, mut stats, mut rng)?,
+            ffn_up: init_linear(d, cfg.ffn_dim, false, quant_mode, mut stats, mut rng)?,
+            ffn_down: init_linear(cfg.ffn_dim, d, false, quant_mode, mut stats, mut rng)?,
+            mhc2,
+        })
+    }
+
+    let final_norm_gamma = Vec.filled<f64>(d, 1.0)
+    let lm_head = init_linear(d, cfg.vocab_size, false, quant_mode, mut stats, mut rng)?
+    let in_proj = init_linear(d * 2, cfg.depth_dim, true, quant_mode, mut stats, mut rng)?
+    let stage_embeds = Vec.with_capacity<consider_blood.quant.EmbeddingTable>(cfg.num_audio_codebooks)
+    let stage_ffns = Vec.with_capacity<consider_blood.quant.LinearLayer>(cfg.num_audio_codebooks)
+    let stage_heads = Vec.with_capacity<consider_blood.quant.LinearLayer>(cfg.num_audio_codebooks)
+    for _ in 0..cfg.num_audio_codebooks {
+        stage_embeds.push(init_embedding(cfg.audio_vocab_size, cfg.depth_dim, mut rng)?)
+        stage_ffns.push(init_linear(cfg.depth_dim, cfg.depth_dim, true, quant_mode, mut stats, mut rng)?)
+        stage_heads.push(init_linear(cfg.depth_dim, cfg.audio_vocab_size, true, quant_mode, mut stats, mut rng)?)
+    }
+    let depth_head = InferDepthHead { in_proj, stage_embeds, stage_ffns, stage_heads }
+    let duplex_head = init_linear(d, 3, true, quant_mode, mut stats, mut rng)?
+    let (rope_cos, rope_sin) = build_tmrope_tables(cfg.max_seq_len, head_dim)
+
+    OmniLmEngine {
+        cfg,
+        quant_mode,
+        quant_stats: stats,
+        text_embed,
+        user_audio_embeds,
+        agent_audio_embeds,
+        blocks,
+        final_norm_gamma,
+        lm_head,
+        depth_head,
+        duplex_head,
+        rope_cos,
+        rope_sin,
+        head_dim,
+        rng_state: 42,
+    }
+}
+
+pub fn OmniLmEngine.config(eng: OmniLmEngine) -> view CognitiveLmConfig {
+    eng.cfg
+}
+
+pub fn OmniLmEngine.quant_mode(eng: OmniLmEngine) -> consider_blood.quant.QuantMode {
+    eng.quant_mode
+}
+
+pub fn OmniLmEngine.quant_stats(eng: OmniLmEngine) -> consider_blood.quant.QuantStats {
+    eng.quant_stats
+}
+
+pub fn OmniLmEngine.create_cache(eng: OmniLmEngine) -> OmniKvCache {
+    OmniKvCache.new(eng.cfg.num_layers, eng.cfg.num_heads, eng.head_dim, eng.cfg.max_seq_len)
+}
+
+/// Runs a single 80 ms stateful KV-cache streaming step.
+pub fn OmniLmEngine.step_tick(
+    mut eng: OmniLmEngine,
+    mut cache: OmniKvCache,
+    text_id: u32,
+    user_audio_codes: Vec<u32>,
+    agent_audio_codes: Vec<u32>,
+    extra_rule_steps: u64,
+    sampling: SamplingConfig,
+) -> LmTickOutput {
+    let d = eng.cfg.d_model
+    let m = eng.cfg.mhc_streams
+
+    loop () {
+        if cache.rule_layers.len() >= extra_rule_steps {
+            break
+        }
+        cache.rule_layers.push(LayerKvCache.new(
+            eng.cfg.num_heads,
+            eng.head_dim,
+            eng.cfg.max_seq_len,
+        ))
+    }
+
+    // 1. Fuse Text + User RFSQ (STT) + Agent RFSQ (z_{t-1}^{self}) embeddings.
+    let fused = eng.text_embed.lookup_copy(text_id)
+    let n_u = if user_audio_codes.len() < eng.user_audio_embeds.len() {
+        user_audio_codes.len()
+    } else {
+        eng.user_audio_embeds.len()
+    }
+    for k in 0..n_u {
+        eng.user_audio_embeds[k].add_into(user_audio_codes[k], mut fused)
+    }
+    let n_a = if agent_audio_codes.len() < eng.agent_audio_embeds.len() {
+        agent_audio_codes.len()
+    } else {
+        eng.agent_audio_embeds.len()
+    }
+    for k in 0..n_a {
+        eng.agent_audio_embeds[k].add_into(agent_audio_codes[k], mut fused)
+    }
+
+    let streams = Vec.with_capacity<f64>(m * d)
+    for _ in 0..m {
+        for j in 0..d {
+            streams.push(fused[j])
+        }
+    }
+
+    let max_pos = if eng.cfg.max_seq_len == 0 { 1 } else { eng.cfg.max_seq_len }
+    let rope_pos = cache.total_ticks % max_pos
+
+    // 2. Stacked CognitiveBlocks with per-layer KV-cache.
+    for l in 0..eng.blocks.len() {
+        streams = run_block_step(
+            eng.blocks[l],
+            mut cache.layers[l],
+            rope_pos,
+            streams,
+            eng.cfg.d_model,
+            eng.cfg.num_heads,
+            eng.head_dim,
+            eng.rope_cos,
+            eng.rope_sin,
+        )
+    }
+
+    // Optional iterative RuleLoop recurrence on the top CognitiveBlock.
+    if extra_rule_steps > 0 && eng.blocks.len() > 0 {
+        let last_idx = eng.blocks.len() - 1
+        for r in 0..extra_rule_steps {
+            streams = run_block_step(
+                eng.blocks[last_idx],
+                mut cache.rule_layers[r],
+                rope_pos,
+                streams,
+                eng.cfg.d_model,
+                eng.cfg.num_heads,
+                eng.head_dim,
+                eng.rope_cos,
+                eng.rope_sin,
+            )
+        }
+    }
+
+    // 3. Mean across M streams + final RMSNorm.
+    let mean_stream = Vec.filled<f64>(d, 0.0)
+    let inv_m = 1.0 / m.to_f64()
+    for s in 0..m {
+        let off = s * d
+        for j in 0..d {
+            mean_stream[j] += streams[off + j] * inv_m
+        }
+    }
+    let hidden_state = rms_norm_weighted(mean_stream, eng.final_norm_gamma)
+
+    // 4. Inner Monologue / Text Head + optional repetition penalty + sampling.
+    let text_logits = eng.lm_head.forward(hidden_state)
+    let sample_logits = consider_blood.math.clone_vec(text_logits)
+    if sampling.repetition_penalty > 1.0 {
+        for i in 0..cache.recent_text_tokens.len() {
+            let idx = cache.recent_text_tokens[i].to_u64()
+            if idx < sample_logits.len() {
+                if sample_logits[idx] > 0.0 {
+                    sample_logits[idx] /= sampling.repetition_penalty
+                } else {
+                    sample_logits[idx] *= sampling.repetition_penalty
+                }
+            }
+        }
+    }
+    let pred_text_id = sample_from_logits(sample_logits, sampling, mut eng.rng_state)
+
+    // 5. Acoustic Depth Head conditioned on `hidden_state` and predicted text embedding.
+    let pred_text_emb = eng.text_embed.lookup_copy(pred_text_id)
+    let joined = Vec.with_capacity<f64>(d * 2)
+    for j in 0..d { joined.push(hidden_state[j]) }
+    for j in 0..d { joined.push(pred_text_emb[j]) }
+
+    let depth_state = eng.depth_head.in_proj.forward(joined)
+    apply_silu(mut depth_state)
+
+    let k_stages = eng.depth_head.stage_heads.len()
+    let audio_codes = Vec.with_capacity<u32>(k_stages)
+    for k in 0..k_stages {
+        let ffn_out = eng.depth_head.stage_ffns[k].forward(depth_state)
+        apply_silu(mut ffn_out)
+        for j in 0..depth_state.len() {
+            depth_state[j] += ffn_out[j]
+        }
+        let stage_logits = eng.depth_head.stage_heads[k].forward(depth_state)
+        let code_k = sample_from_logits(stage_logits, sampling, mut eng.rng_state)
+        audio_codes.push(code_k)
+        if k + 1 < k_stages {
+            eng.depth_head.stage_embeds[k].add_into(code_k, mut depth_state)
+        }
+    }
+
+    // 6. Learned Multilingual MM-When2Speak Duplex Head.
+    let duplex_raw = eng.duplex_head.forward(hidden_state)
+    let duplex_probs = Vec.with_capacity<f64>(3)
+    for i in 0..3 {
+        duplex_probs.push(consider_blood.math.sigmoid(duplex_raw[i]))
+    }
+
+    cache.total_ticks += 1
+    cache.recent_text_tokens.push(pred_text_id)
+    if cache.recent_text_tokens.len() > 64 {
+        let trimmed = Vec.with_capacity<u32>(64)
+        for i in 1..cache.recent_text_tokens.len() {
+            trimmed.push(cache.recent_text_tokens[i])
+        }
+        cache.recent_text_tokens = trimmed
+    }
+
+    LmTickOutput {
+        text_id: pred_text_id,
+        text_logits,
+        audio_codes,
+        duplex_probs,
+        hidden_state,
+    }
+}
+
+priv fn run_block_step(
+    block: InferBlock,
+    mut layer_cache: LayerKvCache,
+    rope_pos: u64,
+    streams: Vec<f64>,
+    d: u64,
+    num_heads: u64,
+    head_dim: u64,
+    rope_cos: Vec<f64>,
+    rope_sin: Vec<f64>,
+) -> Vec<f64> {
+    let h_in = block.mhc1.read_stream(streams, d)
+    let h_norm = rms_norm_weighted(h_in, block.norm1_gamma)
+
+    let q = block.w_q.forward(h_norm)
+    let k = block.w_k.forward(h_norm)
+    let v = block.w_v.forward(h_norm)
+    apply_tmrope_step(mut q, rope_pos, num_heads, head_dim, rope_cos, rope_sin)
+    apply_tmrope_step(mut k, rope_pos, num_heads, head_dim, rope_cos, rope_sin)
+
+    layer_cache.push(k, v)
+    let seq_len = layer_cache.len
+    let stride = layer_cache.max_seq_len * head_dim
+
+    let scale = 1.0 / std.f64.sqrt(head_dim.to_f64())
+    let ctx = Vec.filled<f64>(d, 0.0)
+    let scores = Vec.filled<f64>(seq_len, 0.0)
+
+    for head in 0..num_heads {
+        let q_base = head * head_dim
+        let h_stride = head * stride
+        let max_s = std.f64.NEG_INFINITY
+        for pos in 0..seq_len {
+            let k_base = h_stride + pos * head_dim
+            let dot = 0.0
+            for j in 0..head_dim {
+                dot += q[q_base + j] * layer_cache.k[k_base + j]
+            }
+            let s = dot * scale
+            scores[pos] = s
+            if s > max_s { max_s = s }
+        }
+        let sum_exp = 0.0
+        for pos in 0..seq_len {
+            let e = std.f64.exp(scores[pos] - max_s)
+            scores[pos] = e
+            sum_exp += e
+        }
+        let inv_sum = if sum_exp > 1e-12 { 1.0 / sum_exp } else { 0.0 }
+        for pos in 0..seq_len {
+            let w = scores[pos] * inv_sum
+            let v_base = h_stride + pos * head_dim
+            for j in 0..head_dim {
+                ctx[q_base + j] += w * layer_cache.v[v_base + j]
+            }
+        }
+    }
+
+    let attn_out = block.w_o.forward(ctx)
+    let cms_p = block.cms_proj.forward(h_norm)
+    let cms_g = block.cms_gate.forward(h_norm)
+    let delta1 = Vec.with_capacity<f64>(d)
+    for j in 0..d {
+        delta1.push(attn_out[j] + consider_blood.math.sigmoid(cms_g[j]) * std.f64.tanh(cms_p[j]))
+    }
+
+    let x_mid = block.mhc1.mix_and_inject(streams, delta1, d)
+
+    let f_in_raw = block.mhc2.read_stream(x_mid, d)
+    let f_in = rms_norm_weighted(f_in_raw, block.norm2_gamma)
+    let f_gate = block.ffn_gate.forward(f_in)
+    let f_up = block.ffn_up.forward(f_in)
+    for j in 0..f_gate.len() {
+        let g = f_gate[j]
+        f_gate[j] = (g * consider_blood.math.sigmoid(g)) * f_up[j]
+    }
+    let f_out = block.ffn_down.forward(f_gate)
+    block.mhc2.mix_and_inject(x_mid, f_out, d)
+}
+
+priv fn apply_tmrope_step(
+    mut x: Vec<f64>,
+    pos: u64,
+    num_heads: u64,
+    head_dim: u64,
+    rope_cos: Vec<f64>,
+    rope_sin: Vec<f64>,
+) {
+    let half = head_dim / 2
+    let row_off = pos * half
+    for h in 0..num_heads {
+        let base = h * head_dim
+        for i in 0..half {
+            let even = x[base + i]
+            let odd = x[base + half + i]
+            let c = rope_cos[row_off + i]
+            let s = rope_sin[row_off + i]
+            x[base + i] = even * c - odd * s
+            x[base + half + i] = even * s + odd * c
+        }
+    }
+}
+
+priv fn build_tmrope_tables(max_seq_len: u64, head_dim: u64) -> (Vec<f64>, Vec<f64>) {
+    let half = head_dim / 2
+    let max_pos = if max_seq_len == 0 { 1 } else { max_seq_len }
+    let cos_t = Vec.with_capacity<f64>(max_pos * half)
+    let sin_t = Vec.with_capacity<f64>(max_pos * half)
+    let hd_f = head_dim.to_f64()
+    for pos in 0..max_pos {
+        let p = pos.to_f64()
+        for i in 0..half {
+            let exp_term = (2 * i).to_f64() / hd_f
+            let freq = 1.0 / std.f64.pow(10000.0, exp_term)
+            let theta = p * freq
+            cos_t.push(std.f64.cos(theta))
+            sin_t.push(std.f64.sin(theta))
+        }
+    }
+    (cos_t, sin_t)
+}
+
+priv fn rms_norm_weighted(x: Vec<f64>, gamma: Vec<f64>) -> Vec<f64> {
+    let sum_sq = 0.0
+    for i in 0..x.len() {
+        sum_sq += x[i] * x[i]
+    }
+    let inv_rms = 1.0 / std.f64.sqrt(sum_sq / x.len().to_f64() + 1e-5)
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() {
+        out.push(x[i] * inv_rms * gamma[i])
+    }
+    out
+}
+
+priv fn apply_silu(mut v: Vec<f64>) {
+    for i in 0..v.len() {
+        let x = v[i]
+        v[i] = x * consider_blood.math.sigmoid(x)
+    }
+}
+
+priv fn sample_from_logits(logits: Vec<f64>, cfg: SamplingConfig, mut rng_state: u64) -> u32 {
+    if logits.is_empty() {
+        return 0
+    }
+    if cfg.temperature <= 1e-6 {
+        let best_i: u64 = 0
+        let best_v = std.f64.NEG_INFINITY
+        for i in 0..logits.len() {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_i = i
+            }
+        }
+        return best_i.to_u32()
+    }
+
+    let inv_t = 1.0 / cfg.temperature
+    let n = logits.len()
+    let k_eff = if cfg.top_k > 0 && cfg.top_k < n { cfg.top_k } else { n }
+    let chosen = Vec.filled<bool>(n, false)
+    let top_idx = Vec.with_capacity<u64>(k_eff)
+    let top_val = Vec.with_capacity<f64>(k_eff)
+
+    for _ in 0..k_eff {
+        let bi: u64 = 0
+        let bv = std.f64.NEG_INFINITY
+        let found = false
+        for i in 0..n {
+            let scaled = logits[i] * inv_t
+            if !chosen[i] && (!found || scaled > bv) {
+                bi = i
+                bv = scaled
+                found = true
+            }
+        }
+        chosen[bi] = true
+        top_idx.push(bi)
+        top_val.push(bv)
+    }
+
+    let max_v = top_val[0]
+    let probs = Vec.with_capacity<f64>(k_eff)
+    let sum = 0.0
+    for i in 0..k_eff {
+        let p = std.f64.exp(top_val[i] - max_v)
+        sum += p
+        probs.push(p)
+    }
+    let inv_sum = if sum > 1e-12 { 1.0 / sum } else { 1.0 }
+    for i in 0..k_eff { probs[i] *= inv_sum }
+
+    let top_p = std.f64.clamp(cfg.top_p, 1e-4, 1.0)
+    let cum = 0.0
+    let cut = k_eff
+    for i in 0..k_eff {
+        cum += probs[i]
+        if cum >= top_p {
+            cut = i + 1
+            break
+        }
+    }
+    let norm = 0.0
+    for i in 0..cut { norm += probs[i] }
+
+    let x = if rng_state == 0 { 42 } else { rng_state }
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    rng_state = x
+    let u01 = (x & 16777215u64).to_f64() / 16777216.0
+    let draw = u01 * norm
+
+    let acc = 0.0
+    for i in 0..cut {
+        acc += probs[i]
+        if draw <= acc {
+            return top_idx[i].to_u32()
+        }
+    }
+    top_idx[cut - 1].to_u32()
+}
+
+priv fn parse_lm_config(json: str) -> CognitiveLmConfig fails { consider_blood.error.CoreError } {
+    let root = std.json.Value.parse(json) catch {
+        _ => fail .InvalidData { msg: "invalid config.json" }
+    }
+    CognitiveLmConfig {
+        vocab_size: req_u64(root, "vocab_size")?,
+        audio_vocab_size: req_u64(root, "audio_vocab_size")?,
+        num_audio_codebooks: req_u64(root, "num_audio_codebooks")?,
+        d_model: req_u64(root, "d_model")?,
+        num_layers: req_u64(root, "num_layers")?,
+        num_heads: req_u64(root, "num_heads")?,
+        ffn_dim: req_u64(root, "ffn_dim")?,
+        mhc_streams: req_u64(root, "mhc_streams")?,
+        depth_dim: req_u64(root, "depth_dim")?,
+        max_seq_len: req_u64(root, "max_seq_len")?,
+    }
+}
+
+priv fn req_u64(root: std.json.Value, key: str) -> u64 fails { consider_blood.error.CoreError } {
+    let .Some(v) = root.get_view(key) else {
+        fail .InvalidData { msg: "missing JSON field: ${key}" }
+    }
+    let .Some(n) = v.as_u64() else {
+        fail .InvalidData { msg: "expected u64 JSON field: ${key}" }
+    }
+    n
+}
+
+priv fn read_embedding(
+    sf: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+) -> consider_blood.quant.EmbeddingTable fails { consider_blood.error.CoreError } {
+    let t = sf.get_tensor("${prefix}.weight")?
+    if t.shape.len() != 2 {
+        fail .InvalidData { msg: "expected 2D embedding weight for ${prefix}" }
+    }
+    consider_blood.quant.EmbeddingTable.new(t.shape[0], t.shape[1], move t.data)?
+}
+
+priv fn read_linear(
+    sf: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+    mode: consider_blood.quant.QuantMode,
+    mut stats: consider_blood.quant.QuantStats,
+) -> consider_blood.quant.LinearLayer fails { consider_blood.error.CoreError } {
+    let t = sf.get_tensor("${prefix}.weight")?
+    if t.shape.len() != 2 {
+        fail .InvalidData { msg: "expected 2D linear weight for ${prefix}" }
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_burn_linear(
+        t.data,
+        t.shape[0],
+        t.shape[1],
+        mode,
+    )?
+    stats.fp32_bytes += weight.fp32_bytes()
+    stats.active_bytes += weight.active_bytes()
+    stats.num_matrices += 1
+
+    let bias_name = "${prefix}.bias"
+    let bias: Option<Vec<f64>> = if sf.has_tensor(bias_name) {
+        .Some(sf.get_1d(bias_name)?)
+    } else {
+        .None
+    }
+    consider_blood.quant.LinearLayer { weight, bias }
+}
+
+priv fn next_unit(mut rng: u64) -> f64 {
+    let x = rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    rng = x
+    ((x & 16777215u64).to_f64() / 8388608.0) - 1.0
+}
+
+priv fn init_embedding(
+    vocab: u64,
+    dim: u64,
+    mut rng: u64,
+) -> consider_blood.quant.EmbeddingTable fails { consider_blood.error.CoreError } {
+    let n = vocab * dim
+    let scale = 1.0 / std.f64.sqrt(dim.to_f64() + 1.0)
+    let data = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        data.push(next_unit(mut rng) * scale)
+    }
+    consider_blood.quant.EmbeddingTable.new(vocab, dim, move data)?
+}
+
+priv fn init_linear(
+    in_dim: u64,
+    out_dim: u64,
+    with_bias: bool,
+    mode: consider_blood.quant.QuantMode,
+    mut stats: consider_blood.quant.QuantStats,
+    mut rng: u64,
+) -> consider_blood.quant.LinearLayer fails { consider_blood.error.CoreError } {
+    let n = in_dim * out_dim
+    let scale = 1.0 / std.f64.sqrt(in_dim.to_f64() + 1.0)
+    let raw = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        raw.push(next_unit(mut rng) * scale)
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_burn_linear(raw, in_dim, out_dim, mode)?
+    stats.fp32_bytes += weight.fp32_bytes()
+    stats.active_bytes += weight.active_bytes()
+    stats.num_matrices += 1
+    let bias: Option<Vec<f64>> = if with_bias { .Some(Vec.filled<f64>(out_dim, 0.0)) } else { .None }
+    consider_blood.quant.LinearLayer { weight, bias }
+}

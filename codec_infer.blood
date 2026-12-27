@@ -1,0 +1,622 @@
+namespace consider_blood.codec_infer
+
+// Real-time 80 ms (`12.5 Hz`, `1280` samples @ 16 kHz) pure-Blood streaming
+// `RfsqAudioCodec` inference engine.
+//
+// Loads `codec.safetensors` + `codec_config.json` + `codec.blake3` produced by Rust
+// (`cognitive-train`) or PyTorch (`consider_hf`) and matches Burn's `RfsqAudioCodec`
+// with bit-exact RFSQ discrete codes and `< 1e-5` waveform parity.
+
+pub const FRAME_SAMPLES_16K: u64 = 1280
+pub const FSQ_DIM: u64 = 4
+pub const FSQ_VOCAB_SIZE: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub struct AudioCodecConfig {
+    pub sample_rate_hz: u64
+    pub frame_samples: u64
+    pub base_channels: u64
+    pub latent_dim: u64
+    pub num_rfsq_stages: u64
+}
+
+pub fn AudioCodecConfig.default_config() -> AudioCodecConfig {
+    AudioCodecConfig {
+        sample_rate_hz: 16000,
+        frame_samples: FRAME_SAMPLES_16K,
+        base_channels: 32,
+        latent_dim: 64,
+        num_rfsq_stages: 8,
+    }
+}
+
+pub fn AudioCodecConfig.tiny_test() -> AudioCodecConfig {
+    AudioCodecConfig {
+        sample_rate_hz: 16000,
+        frame_samples: FRAME_SAMPLES_16K,
+        base_channels: 16,
+        latent_dim: 32,
+        num_rfsq_stages: 4,
+    }
+}
+
+/// Packs 4 FSQ grid coordinates `(c0, c1, c2, c3)` on `[8, 5, 5, 5]` into `0..1000`.
+pub fn pack_fsq_coords(c0: u32, c1: u32, c2: u32, c3: u32) -> u32 {
+    c0 + c1 * 8u32 + c2 * 40u32 + c3 * 200u32
+}
+
+/// Unpacks a discrete token ID in `0..1000` back into `(c0, c1, c2, c3)` on `[8, 5, 5, 5]`.
+pub fn unpack_fsq_coords(code: u32) -> (u32, u32, u32, u32) {
+    let clamped = code % 1000u32
+    let c0 = clamped % 8u32
+    let r1 = clamped / 8u32
+    let c1 = r1 % 5u32
+    let r2 = r1 / 5u32
+    let c2 = r2 % 5u32
+    let c3 = r2 / 5u32
+    (c0, c1, c2, c3)
+}
+
+pub struct CodecEncodeResult {
+    pub codes: Vec<u32>
+    pub quantized_latent: Vec<f64>
+}
+
+priv struct Conv1dLayer {
+    priv out_ch: u64
+    priv in_ch: u64
+    priv kernel: u64
+    priv stride: u64
+    priv padding: u64
+    priv weight: Vec<f64>
+    priv bias: Option<Vec<f64>>
+}
+
+priv fn Conv1dLayer.forward(layer: Conv1dLayer, input: Vec<f64>, in_len: u64) -> (Vec<f64>, u64) {
+    let out_len = (in_len + 2 * layer.padding - layer.kernel) / layer.stride + 1
+    let out = Vec.filled<f64>(layer.out_ch * out_len, 0.0)
+    let pad_i = layer.padding.to_i64()
+    let in_len_i = in_len.to_i64()
+
+    for oc in 0..layer.out_ch {
+        let b_val = if layer.bias is .Some(bv) { bv[oc] } else { 0.0 }
+        let out_base = oc * out_len
+        for ot in 0..out_len {
+            let acc = b_val
+            let base_t = (ot * layer.stride).to_i64() - pad_i
+            for ic in 0..layer.in_ch {
+                let w_off = (oc * layer.in_ch + ic) * layer.kernel
+                let in_base = ic * in_len
+                for k in 0..layer.kernel {
+                    let it = base_t + k.to_i64()
+                    if it >= 0 && it < in_len_i {
+                        acc += layer.weight[w_off + k] * input[in_base + it.to_u64()]
+                    }
+                }
+            }
+            out[out_base + ot] = acc
+        }
+    }
+    (out, out_len)
+}
+
+priv struct ConvTranspose1dLayer {
+    priv in_ch: u64
+    priv out_ch: u64
+    priv kernel: u64
+    priv stride: u64
+    priv weight: Vec<f64>
+    priv bias: Option<Vec<f64>>
+}
+
+priv fn ConvTranspose1dLayer.forward(layer: ConvTranspose1dLayer, input: Vec<f64>, in_len: u64) -> (Vec<f64>, u64) {
+    let out_len = (in_len - 1) * layer.stride + layer.kernel
+    let out = Vec.filled<f64>(layer.out_ch * out_len, 0.0)
+    if layer.bias is .Some(bv) {
+        for oc in 0..layer.out_ch {
+            let b_val = bv[oc]
+            let base = oc * out_len
+            for t in 0..out_len {
+                out[base + t] = b_val
+            }
+        }
+    }
+    for ic in 0..layer.in_ch {
+        let in_base = ic * in_len
+        for it in 0..in_len {
+            let x = input[in_base + it]
+            let base_o = it * layer.stride
+            for oc in 0..layer.out_ch {
+                let w_off = (ic * layer.out_ch + oc) * layer.kernel
+                let out_base = oc * out_len + base_o
+                for k in 0..layer.kernel {
+                    out[out_base + k] += x * layer.weight[w_off + k]
+                }
+            }
+        }
+    }
+    (out, out_len)
+}
+
+priv struct InferRfsqStage {
+    priv in_proj: consider_blood.quant.LinearLayer
+    priv out_proj: consider_blood.quant.LinearLayer
+    priv gain: Vec<f64>
+}
+
+/// Real-time 80 ms streaming `RfsqAudioCodec` inference engine.
+pub struct StreamingCodecEngine {
+    priv cfg: AudioCodecConfig
+    priv enc_down1: Conv1dLayer
+    priv enc_res1: Conv1dLayer
+    priv enc_down2: Conv1dLayer
+    priv enc_res2: Conv1dLayer
+    priv enc_down3: Conv1dLayer
+    priv enc_res3: Conv1dLayer
+    priv enc_down4: Conv1dLayer
+    priv stages: Vec<InferRfsqStage>
+    priv dec_up1: ConvTranspose1dLayer
+    priv dec_res1: Conv1dLayer
+    priv dec_up2: ConvTranspose1dLayer
+    priv dec_res2: Conv1dLayer
+    priv dec_up3: ConvTranspose1dLayer
+    priv dec_res3: Conv1dLayer
+    priv dec_up4: ConvTranspose1dLayer
+}
+
+/// Loads and `BLAKE3`-verifies `codec.safetensors`, `codec_config.json`, and `codec.blake3`
+/// from `dir` using Blood's `std.sys.Fs` service.
+pub fn StreamingCodecEngine.load_dir(
+    dir: str,
+) -> StreamingCodecEngine needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let st_bytes = std.sys.Fs.read("${dir}/codec.safetensors")?
+    let cfg_bytes = std.sys.Fs.read("${dir}/codec_config.json")?
+    let hash_bytes = std.sys.Fs.read("${dir}/codec.blake3")?
+    let cfg_json = std.text.from_utf8_slice(cfg_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 codec_config.json" }
+    }
+    let stored_hex = std.text.from_utf8_slice(hash_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 codec.blake3" }
+    }
+
+    consider_blood.safetensors.verify_bundle_blake3(
+        "consider::codec-safetensors-v1",
+        cfg_json,
+        st_bytes,
+        stored_hex,
+    )?
+
+    let cfg = parse_codec_config(cfg_json)?
+    let sf = consider_blood.safetensors.SafeTensorsFile.parse(st_bytes)?
+
+    let enc_down1 = read_conv1d(sf, "enc_down1", 4, 0)?
+    let enc_res1 = read_conv1d(sf, "enc_res1", 1, 3)?
+    let enc_down2 = read_conv1d(sf, "enc_down2", 5, 0)?
+    let enc_res2 = read_conv1d(sf, "enc_res2", 1, 3)?
+    let enc_down3 = read_conv1d(sf, "enc_down3", 8, 0)?
+    let enc_res3 = read_conv1d(sf, "enc_res3", 1, 3)?
+    let enc_down4 = read_conv1d(sf, "enc_down4", 8, 0)?
+
+    let stages = Vec.with_capacity<InferRfsqStage>(cfg.num_rfsq_stages)
+    for idx in 0..cfg.num_rfsq_stages {
+        let in_proj = read_linear_fp32(sf, "rfsq.s${idx}.in_proj")?
+        let out_proj = read_linear_fp32(sf, "rfsq.s${idx}.out_proj")?
+        let scale_raw = sf.get_1d("rfsq.s${idx}.scale")?
+        if scale_raw.len() != FSQ_DIM {
+            fail .DimensionMismatch { expected: FSQ_DIM, actual: scale_raw.len() }
+        }
+        let gain = Vec.with_capacity<f64>(FSQ_DIM)
+        for d in 0..FSQ_DIM {
+            gain.push(consider_blood.math.sigmoid(scale_raw[d]))
+        }
+        stages.push(InferRfsqStage { in_proj, out_proj, gain })
+    }
+
+    let dec_up1 = read_conv_t1d(sf, "dec_up1", 8)?
+    let dec_res1 = read_conv1d(sf, "dec_res1", 1, 3)?
+    let dec_up2 = read_conv_t1d(sf, "dec_up2", 8)?
+    let dec_res2 = read_conv1d(sf, "dec_res2", 1, 3)?
+    let dec_up3 = read_conv_t1d(sf, "dec_up3", 5)?
+    let dec_res3 = read_conv1d(sf, "dec_res3", 1, 3)?
+    let dec_up4 = read_conv_t1d(sf, "dec_up4", 4)?
+
+    StreamingCodecEngine {
+        cfg,
+        enc_down1,
+        enc_res1,
+        enc_down2,
+        enc_res2,
+        enc_down3,
+        enc_res3,
+        enc_down4,
+        stages,
+        dec_up1,
+        dec_res1,
+        dec_up2,
+        dec_res2,
+        dec_up3,
+        dec_res3,
+        dec_up4,
+    }
+}
+
+/// Constructs a deterministic randomly-initialized `StreamingCodecEngine` in pure Blood
+/// (useful for standalone tests and benchmarks without external files).
+pub fn StreamingCodecEngine.new_deterministic(
+    cfg: AudioCodecConfig,
+    seed: u64,
+) -> StreamingCodecEngine fails { consider_blood.error.CoreError } {
+    let rng: u64 = if seed == 0 { 1337 } else { seed }
+    let c1 = if cfg.base_channels < 8 { 8 } else { cfg.base_channels }
+    let c2 = c1 * 2
+    let c3 = c1 * 2
+    let d = if cfg.latent_dim < 8 { 8 } else { cfg.latent_dim }
+
+    let enc_down1 = init_conv1d(c1, 1, 4, 4, 0, mut rng)
+    let enc_res1 = init_conv1d(c1, c1, 7, 1, 3, mut rng)
+    let enc_down2 = init_conv1d(c2, c1, 5, 5, 0, mut rng)
+    let enc_res2 = init_conv1d(c2, c2, 7, 1, 3, mut rng)
+    let enc_down3 = init_conv1d(c3, c2, 8, 8, 0, mut rng)
+    let enc_res3 = init_conv1d(c3, c3, 7, 1, 3, mut rng)
+    let enc_down4 = init_conv1d(d, c3, 8, 8, 0, mut rng)
+
+    let stages = Vec.with_capacity<InferRfsqStage>(cfg.num_rfsq_stages)
+    for _ in 0..cfg.num_rfsq_stages {
+        let in_proj = init_linear_fp32(d, FSQ_DIM, mut rng)?
+        let out_proj = init_linear_fp32(FSQ_DIM, d, mut rng)?
+        let gain = Vec.filled<f64>(FSQ_DIM, consider_blood.math.sigmoid(1.0))
+        stages.push(InferRfsqStage { in_proj, out_proj, gain })
+    }
+
+    let dec_up1 = init_conv_t1d(d, c3, 8, 8, mut rng)
+    let dec_res1 = init_conv1d(c3, c3, 7, 1, 3, mut rng)
+    let dec_up2 = init_conv_t1d(c3, c2, 8, 8, mut rng)
+    let dec_res2 = init_conv1d(c2, c2, 7, 1, 3, mut rng)
+    let dec_up3 = init_conv_t1d(c2, c1, 5, 5, mut rng)
+    let dec_res3 = init_conv1d(c1, c1, 7, 1, 3, mut rng)
+    let dec_up4 = init_conv_t1d(c1, 1, 4, 4, mut rng)
+
+    StreamingCodecEngine {
+        cfg,
+        enc_down1,
+        enc_res1,
+        enc_down2,
+        enc_res2,
+        enc_down3,
+        enc_res3,
+        enc_down4,
+        stages,
+        dec_up1,
+        dec_res1,
+        dec_up2,
+        dec_res2,
+        dec_up3,
+        dec_res3,
+        dec_up4,
+    }
+}
+
+pub fn StreamingCodecEngine.config(eng: StreamingCodecEngine) -> AudioCodecConfig {
+    eng.cfg
+}
+
+/// Encodes one 80 ms (`1280`-sample @ 16 kHz) mono PCM frame into `K` discrete RFSQ codes
+/// and the quantized continuous latent `[latent_dim]`.
+pub fn StreamingCodecEngine.encode_frame_16k(
+    eng: StreamingCodecEngine,
+    pcm_1280: Vec<f64>,
+) -> CodecEncodeResult fails { consider_blood.error.CoreError } {
+    if pcm_1280.len() != FRAME_SAMPLES_16K {
+        fail .DimensionMismatch { expected: FRAME_SAMPLES_16K, actual: pcm_1280.len() }
+    }
+
+    let (h1, l1) = eng.enc_down1.forward(pcm_1280, FRAME_SAMPLES_16K)
+    apply_silu(mut h1)
+    let (r1, _) = eng.enc_res1.forward(h1, l1)
+    apply_silu(mut r1)
+    add_in_place(mut h1, r1)
+
+    let (h2, l2) = eng.enc_down2.forward(h1, l1)
+    apply_silu(mut h2)
+    let (r2, _) = eng.enc_res2.forward(h2, l2)
+    apply_silu(mut r2)
+    add_in_place(mut h2, r2)
+
+    let (h3, l3) = eng.enc_down3.forward(h2, l2)
+    apply_silu(mut h3)
+    let (r3, _) = eng.enc_res3.forward(h3, l3)
+    apply_silu(mut r3)
+    add_in_place(mut h3, r3)
+
+    let (z_raw, _) = eng.enc_down4.forward(h3, l3)
+
+    let d_len = z_raw.len()
+    let residual = Vec.with_capacity<f64>(d_len)
+    for i in 0..d_len {
+        residual.push(std.f64.tanh(z_raw[i]))
+    }
+    let quantized = Vec.filled<f64>(d_len, 0.0)
+    let codes = Vec.with_capacity<u32>(eng.stages.len())
+
+    let levels = [8.0f64, 5.0, 5.0, 5.0]
+    let halves = [3.5f64, 2.0, 2.0, 2.0]
+
+    for stage_idx in 0..eng.stages.len() {
+        let stage_factor = pow_06(stage_idx)
+        let inv_factor = 1.0 / stage_factor
+        let rescaled = Vec.with_capacity<f64>(d_len)
+        for i in 0..d_len {
+            rescaled.push(residual[i] * inv_factor)
+        }
+        let st = eng.stages.get_view(stage_idx)
+        if st is .Some(stage) {
+            let z = stage.in_proj.forward(rescaled)
+            let c0: u32 = 0
+            let c1: u32 = 0
+            let c2: u32 = 0
+            let c3: u32 = 0
+            let q_norm = Vec.filled<f64>(FSQ_DIM, 0.0)
+
+            for d in 0..FSQ_DIM {
+                let bounded = std.f64.tanh(z[d]) * halves[d]
+                let rounded = std.f64.round(bounded)
+                let shifted = rounded + halves[d]
+                let max_idx = levels[d] - 1.0
+                let coord = std.f64.clamp(std.f64.round(shifted), 0.0, max_idx).to_u32()
+                if d == 0 { c0 = coord }
+                else if d == 1 { c1 = coord }
+                else if d == 2 { c2 = coord }
+                else { c3 = coord }
+                q_norm[d] = (rounded / halves[d]) * stage.gain[d]
+            }
+            codes.push(pack_fsq_coords(c0, c1, c2, c3))
+
+            let delta = stage.out_proj.forward(q_norm)
+            for i in 0..d_len {
+                let dv = delta[i] * stage_factor
+                quantized[i] += dv
+                residual[i] -= dv
+            }
+        }
+    }
+
+    CodecEncodeResult {
+        codes,
+        quantized_latent: quantized,
+    }
+}
+
+/// Native 80 ms TTS synthesis: decodes `K` discrete RFSQ codes directly into `1280` mono
+/// 16 kHz PCM samples.
+pub fn StreamingCodecEngine.decode_codes_16k(
+    eng: StreamingCodecEngine,
+    codes: Vec<u32>,
+) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if codes.is_empty() {
+        fail .EmptyInput { msg: "decode_codes_16k requires at least one RFSQ code" }
+    }
+    let latent = Vec.filled<f64>(eng.cfg.latent_dim, 0.0)
+    let n_stages = if codes.len() < eng.stages.len() { codes.len() } else { eng.stages.len() }
+    let halves = [3.5f64, 2.0, 2.0, 2.0]
+
+    for stage_idx in 0..n_stages {
+        let stage_factor = pow_06(stage_idx)
+        let (c0, c1, c2, c3) = unpack_fsq_coords(codes[stage_idx])
+        let coords = [c0.to_f64(), c1.to_f64(), c2.to_f64(), c3.to_f64()]
+        let st = eng.stages.get_view(stage_idx)
+        if st is .Some(stage) {
+            let q_norm = Vec.with_capacity<f64>(FSQ_DIM)
+            for d in 0..FSQ_DIM {
+                q_norm.push(((coords[d] - halves[d]) / halves[d]) * stage.gain[d])
+            }
+            let delta = stage.out_proj.forward(q_norm)
+            for i in 0..eng.cfg.latent_dim {
+                latent[i] += delta[i] * stage_factor
+            }
+        }
+    }
+    eng.decode_latent_16k(latent)
+}
+
+/// Decodes a continuous 12.5 Hz latent `[latent_dim]` into `1280` mono 16 kHz PCM samples.
+pub fn StreamingCodecEngine.decode_latent_16k(eng: StreamingCodecEngine, latent: Vec<f64>) -> Vec<f64> {
+    let (d1, l1) = eng.dec_up1.forward(latent, 1)
+    apply_silu(mut d1)
+    let (r1, _) = eng.dec_res1.forward(d1, l1)
+    apply_silu(mut r1)
+    add_in_place(mut d1, r1)
+
+    let (d2, l2) = eng.dec_up2.forward(d1, l1)
+    apply_silu(mut d2)
+    let (r2, _) = eng.dec_res2.forward(d2, l2)
+    apply_silu(mut r2)
+    add_in_place(mut d2, r2)
+
+    let (d3, l3) = eng.dec_up3.forward(d2, l2)
+    apply_silu(mut d3)
+    let (r3, _) = eng.dec_res3.forward(d3, l3)
+    apply_silu(mut r3)
+    add_in_place(mut d3, r3)
+
+    let (wav, _) = eng.dec_up4.forward(d3, l3)
+    wav
+}
+
+priv fn pow_06(n: u64) -> f64 {
+    let acc = 1.0
+    for _ in 0..n {
+        acc *= 0.6
+    }
+    acc
+}
+
+priv fn apply_silu(mut v: Vec<f64>) {
+    for i in 0..v.len() {
+        let x = v[i]
+        v[i] = x * consider_blood.math.sigmoid(x)
+    }
+}
+
+priv fn add_in_place(mut dst: Vec<f64>, src: Vec<f64>) {
+    for i in 0..dst.len() {
+        dst[i] += src[i]
+    }
+}
+
+priv fn parse_codec_config(json: str) -> AudioCodecConfig fails { consider_blood.error.CoreError } {
+    let root = std.json.Value.parse(json) catch {
+        _ => fail .InvalidData { msg: "invalid codec_config.json" }
+    }
+    AudioCodecConfig {
+        sample_rate_hz: req_u64(root, "sample_rate_hz")?,
+        frame_samples: req_u64(root, "frame_samples")?,
+        base_channels: req_u64(root, "base_channels")?,
+        latent_dim: req_u64(root, "latent_dim")?,
+        num_rfsq_stages: req_u64(root, "num_rfsq_stages")?,
+    }
+}
+
+priv fn req_u64(root: std.json.Value, key: str) -> u64 fails { consider_blood.error.CoreError } {
+    let .Some(v) = root.get_view(key) else {
+        fail .InvalidData { msg: "missing JSON field: ${key}" }
+    }
+    let .Some(n) = v.as_u64() else {
+        fail .InvalidData { msg: "expected u64 JSON field: ${key}" }
+    }
+    n
+}
+
+priv fn read_conv1d(
+    sf: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+    stride: u64,
+    padding: u64,
+) -> Conv1dLayer fails { consider_blood.error.CoreError } {
+    let t = sf.get_tensor("${prefix}.weight")?
+    if t.shape.len() != 3 {
+        fail .InvalidData { msg: "expected 3D Conv1d weight for ${prefix}" }
+    }
+    let bias_name = "${prefix}.bias"
+    let bias: Option<Vec<f64>> = if sf.has_tensor(bias_name) {
+        .Some(sf.get_1d(bias_name)?)
+    } else {
+        .None
+    }
+    Conv1dLayer {
+        out_ch: t.shape[0],
+        in_ch: t.shape[1],
+        kernel: t.shape[2],
+        stride,
+        padding,
+        weight: t.data,
+        bias,
+    }
+}
+
+priv fn read_conv_t1d(
+    sf: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+    stride: u64,
+) -> ConvTranspose1dLayer fails { consider_blood.error.CoreError } {
+    let t = sf.get_tensor("${prefix}.weight")?
+    if t.shape.len() != 3 {
+        fail .InvalidData { msg: "expected 3D ConvTranspose1d weight for ${prefix}" }
+    }
+    let bias_name = "${prefix}.bias"
+    let bias: Option<Vec<f64>> = if sf.has_tensor(bias_name) {
+        .Some(sf.get_1d(bias_name)?)
+    } else {
+        .None
+    }
+    ConvTranspose1dLayer {
+        in_ch: t.shape[0],
+        out_ch: t.shape[1],
+        kernel: t.shape[2],
+        stride,
+        weight: t.data,
+        bias,
+    }
+}
+
+priv fn read_linear_fp32(
+    sf: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+) -> consider_blood.quant.LinearLayer fails { consider_blood.error.CoreError } {
+    let t = sf.get_tensor("${prefix}.weight")?
+    if t.shape.len() != 2 {
+        fail .InvalidData { msg: "expected 2D linear weight for ${prefix}" }
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_burn_linear(
+        t.data,
+        t.shape[0],
+        t.shape[1],
+        .Fp32,
+    )?
+    let bias_name = "${prefix}.bias"
+    let bias: Option<Vec<f64>> = if sf.has_tensor(bias_name) {
+        .Some(sf.get_1d(bias_name)?)
+    } else {
+        .None
+    }
+    consider_blood.quant.LinearLayer { weight, bias }
+}
+
+priv fn xorshift64(mut state: u64) -> f64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    ((x & 16777215u64).to_f64() / 8388608.0) - 1.0
+}
+
+priv fn init_conv1d(
+    out_ch: u64,
+    in_ch: u64,
+    kernel: u64,
+    stride: u64,
+    padding: u64,
+    mut rng: u64,
+) -> Conv1dLayer {
+    let n = out_ch * in_ch * kernel
+    let scale = 1.0 / std.f64.sqrt((in_ch * kernel).to_f64() + 1.0)
+    let weight = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        weight.push(xorshift64(mut rng) * scale)
+    }
+    let bias = Vec.filled<f64>(out_ch, 0.0)
+    Conv1dLayer { out_ch, in_ch, kernel, stride, padding, weight, bias: .Some(bias) }
+}
+
+priv fn init_conv_t1d(
+    in_ch: u64,
+    out_ch: u64,
+    kernel: u64,
+    stride: u64,
+    mut rng: u64,
+) -> ConvTranspose1dLayer {
+    let n = in_ch * out_ch * kernel
+    let scale = 1.0 / std.f64.sqrt((in_ch * kernel).to_f64() + 1.0)
+    let weight = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        weight.push(xorshift64(mut rng) * scale)
+    }
+    let bias = Vec.filled<f64>(out_ch, 0.0)
+    ConvTranspose1dLayer { in_ch, out_ch, kernel, stride, weight, bias: .Some(bias) }
+}
+
+priv fn init_linear_fp32(
+    in_dim: u64,
+    out_dim: u64,
+    mut rng: u64,
+) -> consider_blood.quant.LinearLayer fails { consider_blood.error.CoreError } {
+    let n = in_dim * out_dim
+    let scale = 1.0 / std.f64.sqrt(in_dim.to_f64() + 1.0)
+    let raw = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        raw.push(xorshift64(mut rng) * scale)
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_burn_linear(raw, in_dim, out_dim, .Fp32)?
+    let bias = Vec.filled<f64>(out_dim, 0.0)
+    consider_blood.quant.LinearLayer { weight, bias: .Some(bias) }
+}

@@ -1,0 +1,206 @@
+namespace consider_blood.quant
+
+// Per-output-channel symmetric `INT8` (W8A64) and `FP32` linear operators for
+// low-latency 80 ms real-time inference in `consider-blood`.
+//
+// Automatically transposes Burn `Linear.weight` (`[in_dim, out_dim]`) into cache-friendly
+// row-major `[out_dim, in_dim]` layout at load time.
+
+@derive(Copy, Eq, Show)
+pub enum QuantMode {
+    Fp32
+    Int8
+}
+
+@derive(Copy, Show)
+pub struct QuantStats {
+    pub fp32_bytes: u64
+    pub active_bytes: u64
+    pub num_matrices: u64
+}
+
+pub fn QuantStats.empty() -> QuantStats {
+    QuantStats {
+        fp32_bytes: 0,
+        active_bytes: 0,
+        num_matrices: 0,
+    }
+}
+
+pub fn QuantStats.compression_ratio(s: QuantStats) -> f64 {
+    if s.active_bytes == 0 {
+        return 1.0
+    }
+    s.fp32_bytes.to_f64() / s.active_bytes.to_f64()
+}
+
+/// Row-major `[out_dim, in_dim]` weight matrix stored in either `FP32` (as `f64`) or `INT8`.
+pub struct WeightMatrix {
+    pub mode: QuantMode
+    pub out_dim: u64
+    pub in_dim: u64
+    priv fp_data: Vec<f64>
+    priv q_data: Vec<i8>
+    priv q_scales: Vec<f64>
+}
+
+/// Builds a row-major `[out_dim, in_dim]` `WeightMatrix` from Burn's `[in_dim, out_dim]` layout.
+pub fn WeightMatrix.from_burn_linear(
+    burn_weights: Vec<f64>,
+    in_dim: u64,
+    out_dim: u64,
+    mode: QuantMode,
+) -> WeightMatrix fails { consider_blood.error.CoreError } {
+    let expected = in_dim * out_dim
+    if burn_weights.len() != expected {
+        fail .DimensionMismatch { expected, actual: burn_weights.len() }
+    }
+    let row_major = Vec.filled<f64>(expected, 0.0)
+    for i in 0..in_dim {
+        let src_off = i * out_dim
+        for o in 0..out_dim {
+            row_major[o * in_dim + i] = burn_weights[src_off + o]
+        }
+    }
+    WeightMatrix.from_row_major(move row_major, out_dim, in_dim, mode)
+}
+
+pub fn WeightMatrix.from_row_major(
+    move row_major: Vec<f64>,
+    out_dim: u64,
+    in_dim: u64,
+    mode: QuantMode,
+) -> WeightMatrix {
+    match mode {
+        .Fp32 => WeightMatrix {
+            mode,
+            out_dim,
+            in_dim,
+            fp_data: row_major,
+            q_data: [],
+            q_scales: [],
+        },
+        .Int8 => {
+            let q_data = Vec.with_capacity<i8>(row_major.len())
+            let q_scales = Vec.with_capacity<f64>(out_dim)
+            for o in 0..out_dim {
+                let base = o * in_dim
+                let max_abs = 0.0
+                for i in 0..in_dim {
+                    let av = std.f64.abs(row_major[base + i])
+                    if av > max_abs {
+                        max_abs = av
+                    }
+                }
+                let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 }
+                let inv_scale = 1.0 / scale
+                q_scales.push(scale)
+                for i in 0..in_dim {
+                    let qf = std.f64.clamp(std.f64.round(row_major[base + i] * inv_scale), -127.0, 127.0)
+                    q_data.push(qf.to_i8())
+                }
+            }
+            WeightMatrix {
+                mode,
+                out_dim,
+                in_dim,
+                fp_data: [],
+                q_data,
+                q_scales,
+            }
+        }
+    }
+}
+
+pub fn WeightMatrix.fp32_bytes(w: WeightMatrix) -> u64 {
+    w.in_dim * w.out_dim * 4
+}
+
+pub fn WeightMatrix.active_bytes(w: WeightMatrix) -> u64 {
+    match w.mode {
+        .Fp32 => w.in_dim * w.out_dim * 4,
+        .Int8 => w.q_data.len() + w.q_scales.len() * 4,
+    }
+}
+
+/// Computes `y = W @ x + bias` where `x` has length `in_dim` and `out` has length `out_dim`.
+pub fn WeightMatrix.matvec_into(w: WeightMatrix, x: Vec<f64>, bias: Option<Vec<f64>>, mut out: Vec<f64>) {
+    match w.mode {
+        .Fp32 => {
+            for o in 0..w.out_dim {
+                let base = o * w.in_dim
+                let acc = 0.0
+                for i in 0..w.in_dim {
+                    acc += w.fp_data[base + i] * x[i]
+                }
+                if bias is .Some(b) {
+                    acc += b[o]
+                }
+                out[o] = acc
+            }
+        }
+        .Int8 => {
+            for o in 0..w.out_dim {
+                let base = o * w.in_dim
+                let acc = 0.0
+                for i in 0..w.in_dim {
+                    acc += w.q_data[base + i].to_f64() * x[i]
+                }
+                acc *= w.q_scales[o]
+                if bias is .Some(b) {
+                    acc += b[o]
+                }
+                out[o] = acc
+            }
+        }
+    }
+}
+
+pub struct LinearLayer {
+    pub weight: WeightMatrix
+    pub bias: Option<Vec<f64>>
+}
+
+pub fn LinearLayer.forward(l: LinearLayer, x: Vec<f64>) -> Vec<f64> {
+    let out = Vec.filled<f64>(l.weight.out_dim, 0.0)
+    l.weight.matvec_into(x, l.bias, mut out)
+    out
+}
+
+pub fn LinearLayer.forward_into(l: LinearLayer, x: Vec<f64>, mut out: Vec<f64>) {
+    l.weight.matvec_into(x, l.bias, mut out)
+}
+
+pub struct EmbeddingTable {
+    pub vocab_size: u64
+    pub dim: u64
+    pub data: Vec<f64>
+}
+
+pub fn EmbeddingTable.new(vocab_size: u64, dim: u64, move data: Vec<f64>) -> EmbeddingTable fails { consider_blood.error.CoreError } {
+    let expected = vocab_size * dim
+    if data.len() != expected {
+        fail .DimensionMismatch { expected, actual: data.len() }
+    }
+    EmbeddingTable { vocab_size, dim, data }
+}
+
+pub fn EmbeddingTable.lookup_copy(emb: EmbeddingTable, id: u32) -> Vec<f64> {
+    let max_idx = if emb.vocab_size > 0 { emb.vocab_size - 1 } else { 0 }
+    let idx = if id.to_u64() <= max_idx { id.to_u64() } else { max_idx }
+    let base = idx * emb.dim
+    let out = Vec.with_capacity<f64>(emb.dim)
+    for j in 0..emb.dim {
+        out.push(emb.data[base + j])
+    }
+    out
+}
+
+pub fn EmbeddingTable.add_into(emb: EmbeddingTable, id: u32, mut dst: Vec<f64>) {
+    let max_idx = if emb.vocab_size > 0 { emb.vocab_size - 1 } else { 0 }
+    let idx = if id.to_u64() <= max_idx { id.to_u64() } else { max_idx }
+    let base = idx * emb.dim
+    for j in 0..emb.dim {
+        dst[j] += emb.data[base + j]
+    }
+}
