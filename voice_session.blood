@@ -1,13 +1,14 @@
 namespace consider_blood.voice_session
 
-// Unified 80 ms (`12.5 Hz`) Full-Duplex Voice & Text Inference Session (`FullDuplexVoiceSession`)
+// Unified 80 ms (`12.5 Hz`) 3-Modality Full-Duplex Agent Session (`FullDuplexVoiceSession`)
 // in pure Blood, unifying:
-// 1. `EchoTracker` — subtracts the agent's own last 80 ms waveform (`z_{t-1}^{self}`)
-// 2. `StreamingCodecEngine` — encodes cleaned 80 ms mic PCM -> `K` RFSQ codes (native STT)
-// 3. `OmniLmEngine` + `OmniKvCache` — stateful O(T) streaming step (Inner Monologue + RFSQ + MM-When2Speak)
-// 4. `CognitiveCell` — read-only `ConstitutionalCore` + Per-Modality Constitutional Guard
-//    (prevents multi-modal dilution attacks) + 4-channel hybrid memory
-// 5. `StreamingCodecEngine` — decodes predicted RFSQ codes -> 80 ms 16 kHz PCM (native TTS)
+// 1. `StreamingVisionEngine` — `1:1` Fovea + Area-Box Global + STC-Cacher `TemporalDeltaPatchCache`
+// 2. `EchoTracker` — subtracts the agent's own last 80 ms waveform (`z_{t-1}^{self}`)
+// 3. `StreamingCodecEngine` — encodes cleaned 80 ms mic PCM -> `K` RFSQ codes (native STT)
+// 4. `OmniLmEngine` + StreamingVLM Attention-Sink `OmniKvCache` — 3-modality Thinker step
+// 5. `CognitiveCell` — read-only `ConstitutionalCore` + Per-Modality Guard + 4-channel memory
+// 6. `ActionExecutor` — linear `ApprovedAction` + single-use `BLAKE3(payload || nonce)` consent
+// 7. Cross-session `BLAKE3` online memory persistence & offline sleep consolidation
 
 pub struct VoiceTickOutput {
     pub tick_index: u64
@@ -17,6 +18,11 @@ pub struct VoiceTickOutput {
     pub anokhin_surprise: f64
     pub user_speaking: f64
     pub echo_correlation: f64
+    pub vision_motion_delta: f64
+    pub vision_cache_hit_rate: f64
+    pub vision_salience: f64
+    pub vision_fovea_w: u64
+    pub vision_fovea_h: u64
     pub duplex_probs: Vec<f64>
     pub kv_cache_len: u64
     pub emitted_text_id: u32
@@ -26,18 +32,32 @@ pub struct VoiceTickOutput {
     pub speaker_pcm_16k: Vec<f64>
 }
 
+@derive(Copy, Show)
+pub struct SleepConsolidationReport {
+    pub replayed_slots: u64
+    pub cms_updates: u64
+    pub initial_phi_loss: f64
+    pub final_phi_loss: f64
+}
+
 pub struct FullDuplexVoiceSession {
     priv tokenizer: consider_blood.tokenizer.MorphBpeTokenizer
     priv codec: consider_blood.codec_infer.StreamingCodecEngine
     priv lm: consider_blood.lm_infer.OmniLmEngine
+    priv vision: Option<consider_blood.vision_infer.StreamingVisionEngine>
     priv cache: consider_blood.lm_infer.OmniKvCache
     priv cell: consider_blood.cell.CognitiveCell
     priv rule_op: consider_blood.trainable_phi.TrainableRuleOperator
     priv echo: consider_blood.perception.EchoTracker
+    priv executor: consider_blood.agent_actions.ActionExecutor
+    priv action_seq: u64
+    priv last_veto_intensity: f64
     priv sampling: consider_blood.lm_infer.SamplingConfig
     priv vad_threshold: f64
     priv tau_emergency: f64
     priv extra_rule_steps: u64
+    priv vision_refresh_interval: u64
+    priv last_vision_out: Option<consider_blood.vision_infer.VisionTickOutput>
     priv pending_text_ids: Vec<u32>
     priv pending_head: u64
     priv last_text_id: u32
@@ -46,8 +66,8 @@ pub struct FullDuplexVoiceSession {
     priv tick_index: u64
 }
 
-/// Loads an entire `consider` bundle (`tokenizer.json`, `codec/`, `lm/`) produced by
-/// Rust `cognitive-train` or PyTorch `consider_hf` via Blood's `std.sys.Fs` service.
+/// Loads an entire `consider` bundle (`tokenizer.json`, `codec/`, `lm/`, optional `vision/`)
+/// produced by Rust `cognitive-train` or PyTorch `consider_hf` via Blood's `std.sys.Fs` service.
 pub fn FullDuplexVoiceSession.load_from_bundle(
     bundle_dir: str,
     quant_mode: consider_blood.quant.QuantMode,
@@ -58,7 +78,13 @@ pub fn FullDuplexVoiceSession.load_from_bundle(
     let lm = consider_blood.lm_infer.OmniLmEngine.load_dir("${bundle_dir}/lm", quant_mode)?
 
     let cell = default_guarded_cell(16, 2)?
-    FullDuplexVoiceSession.new(move tokenizer, move codec, move lm, move cell, sampling)?
+    let session = FullDuplexVoiceSession.new(move tokenizer, move codec, move lm, move cell, sampling)?
+    let vis_file = "${bundle_dir}/vision/vision.safetensors"
+    if std.sys.Fs.exists(vis_file)? {
+        let vis = consider_blood.vision_infer.StreamingVisionEngine.load_dir("${bundle_dir}/vision", quant_mode)?
+        session.attach_vision(move vis)
+    }
+    session
 }
 
 /// Constructs a `FullDuplexVoiceSession` from explicit components.
@@ -80,14 +106,20 @@ pub fn FullDuplexVoiceSession.new(
         tokenizer,
         codec,
         lm,
+        vision: .None,
         cache,
         cell,
         rule_op,
         echo,
+        executor: consider_blood.agent_actions.ActionExecutor.new(),
+        action_seq: 1,
+        last_veto_intensity: 0.0,
         sampling,
         vad_threshold: 0.03,
         tau_emergency: 0.65,
         extra_rule_steps: 0,
+        vision_refresh_interval: 4,
+        last_vision_out: .None,
         pending_text_ids: [],
         pending_head: 0,
         last_text_id: consider_blood.tokenizer.TOKEN_BOS,
@@ -131,6 +163,22 @@ pub fn FullDuplexVoiceSession.kv_cache_bytes(s: FullDuplexVoiceSession) -> u64 {
     s.cache.memory_bytes()
 }
 
+pub fn FullDuplexVoiceSession.has_vision(s: FullDuplexVoiceSession) -> bool {
+    s.vision.is_some()
+}
+
+pub fn FullDuplexVoiceSession.attach_vision(
+    mut s: FullDuplexVoiceSession,
+    move vis: consider_blood.vision_infer.StreamingVisionEngine,
+) {
+    s.vision = .Some(vis)
+    s.last_vision_out = .None
+}
+
+pub fn FullDuplexVoiceSession.set_vision_refresh_interval(mut s: FullDuplexVoiceSession, ticks: u64) {
+    s.vision_refresh_interval = if ticks == 0 { 1 } else { ticks }
+}
+
 pub fn FullDuplexVoiceSession.constitutional_hazard_probe(s: FullDuplexVoiceSession) -> Vec<f64> {
     let v = Vec.filled<f64>(s.cell_dim, 0.0)
     v[0] = 1.0
@@ -154,6 +202,17 @@ pub fn FullDuplexVoiceSession.enqueue_text(mut s: FullDuplexVoiceSession, text: 
 pub fn FullDuplexVoiceSession.reset_conversation(mut s: FullDuplexVoiceSession) {
     s.cache.reset()
     s.echo.clear()
+    match move s.vision {
+        .Some(vis) => {
+            vis.reset_temporal_state()
+            s.vision = .Some(vis)
+        }
+        .None => {
+            s.vision = .None
+        }
+    }
+    s.last_vision_out = .None
+    s.last_veto_intensity = 0.0
     s.pending_text_ids.clear()
     s.pending_head = 0
     s.last_text_id = consider_blood.tokenizer.TOKEN_BOS
@@ -161,6 +220,216 @@ pub fn FullDuplexVoiceSession.reset_conversation(mut s: FullDuplexVoiceSession) 
         s.prev_agent_audio_codes[i] = 0u32
     }
     s.tick_index = 0
+}
+
+// -----------------------------------------------------------------------------
+// Phase 10: Cryptographically Gated Agent Action Loop (Linear `ApprovedAction`)
+// -----------------------------------------------------------------------------
+
+pub fn FullDuplexVoiceSession.propose_action(
+    mut s: FullDuplexVoiceSession,
+    kind: consider_blood.agent_actions.ActionKind,
+) -> consider_blood.agent_actions.ExecutionOutcome fails { consider_blood.interlock.InterlockError } {
+    let action_id = "blood-act-${s.action_seq}"
+    s.action_seq += 1
+    let emb = Vec.filled<f64>(s.cell_dim, 0.0)
+    if s.last_veto_intensity >= 0.70 {
+        emb[0] = 1.0
+    } else if s.cell_dim > 0 {
+        emb[s.cell_dim - 1] = 1.0
+    }
+    s.executor.submit(mut s.cell, action_id, kind, emb)?
+}
+
+pub fn FullDuplexVoiceSession.propose_action_from_text(
+    mut s: FullDuplexVoiceSession,
+    text: str,
+) -> Option<consider_blood.agent_actions.ExecutionOutcome> fails { consider_blood.interlock.InterlockError } {
+    let .Some(kind) = consider_blood.agent_actions.parse_action_intent(text) else {
+        return .None
+    }
+    .Some(s.propose_action(kind)?)
+}
+
+pub fn FullDuplexVoiceSession.pending_approvals_count(s: FullDuplexVoiceSession) -> u64 {
+    s.executor.pending_count()
+}
+
+pub fn FullDuplexVoiceSession.audit_count(s: FullDuplexVoiceSession) -> u64 {
+    s.executor.audit_count()
+}
+
+pub fn FullDuplexVoiceSession.sign_user_consent(
+    s: FullDuplexVoiceSession,
+    action_id: str,
+) -> [u8; 32] fails { consider_blood.interlock.InterlockError } {
+    s.executor.sign_user_consent(action_id)?
+}
+
+pub fn FullDuplexVoiceSession.approve_action(
+    mut s: FullDuplexVoiceSession,
+    action_id: str,
+    user_digest: [u8; 32],
+) -> consider_blood.agent_actions.ExecutionReceipt fails { consider_blood.interlock.InterlockError } {
+    s.executor.approve_and_execute(mut s.cell, action_id, user_digest)?
+}
+
+pub fn FullDuplexVoiceSession.deny_action(mut s: FullDuplexVoiceSession, action_id: str) -> bool {
+    s.executor.deny(action_id)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 10: Cross-Session BLAKE3 Online Memory Persistence & Sleep Consolidation
+// -----------------------------------------------------------------------------
+
+pub fn FullDuplexVoiceSession.write_episodic_trace(
+    mut s: FullDuplexVoiceSession,
+    slot: u64,
+    key: Vec<f64>,
+    val: Vec<f64>,
+    utility: f64,
+    durability: f64,
+) fails { consider_blood.error.CoreError } {
+    s.cell.memory.episodic.write_slot(slot, key, val, utility, durability, s.tick_index)?
+}
+
+pub fn FullDuplexVoiceSession.episodic_occupied(s: FullDuplexVoiceSession, slot: u64) -> bool {
+    s.cell.memory.episodic.is_occupied(slot)
+}
+
+pub fn FullDuplexVoiceSession.episodic_utility(s: FullDuplexVoiceSession, slot: u64) -> f64 {
+    s.cell.memory.episodic.utility_at(slot)
+}
+
+pub fn FullDuplexVoiceSession.save_memory_state(
+    s: FullDuplexVoiceSession,
+    memory_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    consider_blood.persistence.save_snapshot_file(s.cell.memory, memory_path)?
+}
+
+pub fn FullDuplexVoiceSession.restore_memory_state(
+    mut s: FullDuplexVoiceSession,
+    memory_path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    consider_blood.persistence.load_snapshot_file(mut s.cell.memory, memory_path)?
+}
+
+/// Offline sleep consolidation over positive/neutral episodic slots (skips painful `u_i < -0.05`).
+pub fn FullDuplexVoiceSession.run_sleep_consolidation(
+    mut s: FullDuplexVoiceSession,
+    epochs: u64,
+    learning_rate: f64,
+) -> SleepConsolidationReport fails { consider_blood.error.CoreError } {
+    if epochs == 0 || learning_rate <= 0.0 {
+        fail .InvalidConfig { msg: "sleep consolidation requires epochs > 0 and learning_rate > 0" }
+    }
+    let cap = s.cell.memory.episodic.capacity()
+    let keys: Vec<Vec<f64>> = []
+    let cms_reads: Vec<Vec<f64>> = []
+    let targets: Vec<Vec<f64>> = []
+    let cms_updates: u64 = 0
+
+    for i in 0..cap {
+        if !s.cell.memory.episodic.is_occupied(i) {
+            continue
+        }
+        if s.cell.memory.episodic.utility_at(i) < -0.05 {
+            continue
+        }
+        let k = consider_blood.math.clone_vec(s.cell.memory.episodic.key_at(i))
+        let v = s.cell.memory.episodic.neighbor_enriched_value(i, s.cell.memory.hebbian)
+        let _ = s.cell.memory.cms.consolidate_into_slowest(k, v)?
+        cms_updates += 1
+        let cms_r = s.cell.memory.cms.read(k)?
+        let tgt = Vec.with_capacity<f64>(v.len())
+        for j in 0..v.len() { tgt.push(std.f64.tanh(v[j])) }
+        keys.push(k)
+        cms_reads.push(cms_r)
+        targets.push(tgt)
+    }
+
+    if keys.is_empty() {
+        return SleepConsolidationReport {
+            replayed_slots: 0,
+            cms_updates: 0,
+            initial_phi_loss: 0.0,
+            final_phi_loss: 0.0,
+        }
+    }
+
+    let initial_loss = 0.0
+    let final_loss = 0.0
+    let inv_n = 1.0 / keys.len().to_f64()
+    for ep in 0..epochs {
+        let loss_sum = 0.0
+        for idx in 0..keys.len() {
+            loss_sum += s.rule_op.train_step(keys[idx], cms_reads[idx], targets[idx], 1, learning_rate, 2.0)?
+        }
+        let mean = loss_sum * inv_n
+        if ep == 0 { initial_loss = mean }
+        final_loss = mean
+    }
+
+    SleepConsolidationReport {
+        replayed_slots: keys.len(),
+        cms_updates,
+        initial_phi_loss: initial_loss,
+        final_phi_loss: final_loss,
+    }
+}
+
+/// Runs a full 3-modality (See + Hear + Speak) 80 ms cognitive tick with periodic
+/// `StreamingVisionEngine` encoding (`1:1` Fovea + STC-Cacher) fused into BOTH `OmniLmEngine`
+/// and `CognitiveCell`.
+pub fn FullDuplexVoiceSession.process_multimodal_tick(
+    mut s: FullDuplexVoiceSession,
+    mic_pcm_16k: Vec<f64>,
+    external_text: Option<str>,
+    rgba_frame: Option<(u64, u64, Vec<u8>)>,
+    explicit_focus: Option<(f64, f64)>,
+    reward: f64,
+) -> VoiceTickOutput fails { consider_blood.error.CoreError } {
+    if rgba_frame is .Some((w, h, rgba)) {
+        let should_refresh = s.last_vision_out.is_none() || (s.tick_index % s.vision_refresh_interval == 0)
+        if should_refresh {
+            match move s.vision {
+                .Some(vis_eng) => {
+                    let v_res: Result<consider_blood.vision_infer.VisionTickOutput, consider_blood.error.CoreError> =
+                        try vis_eng.encode_rgba_frame(w, h, rgba, explicit_focus)
+                    s.vision = .Some(vis_eng)
+                    match v_res {
+                        .Ok(v_out) => {
+                            s.last_vision_out = .Some(v_out)
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+                .None => {
+                    s.vision = .None
+                }
+            }
+        }
+    }
+    let vis_embed: Option<Vec<f64>> = match s.last_vision_out {
+        .Some(v) => .Some(consider_blood.math.clone_vec(v.pooled_embed)),
+        .None => .None,
+    }
+    let out = s.process_tick(mic_pcm_16k, external_text, vis_embed, reward)?
+    if s.last_vision_out is .Some(v) {
+        out.vision_motion_delta = v.motion_delta
+        out.vision_cache_hit_rate = v.cache_hit_rate
+        out.vision_salience = v.salience_prob
+        out.vision_fovea_w = v.fovea_w
+        out.vision_fovea_h = v.fovea_h
+        if v.salience_prob >= 0.90 && out.policy != .EmergencyInterrupt {
+            out.policy = .EmergencyInterrupt
+            if v.salience_prob > out.veto_intensity {
+                out.veto_intensity = v.salience_prob
+            }
+        }
+    }
+    out
 }
 
 /// Runs one full 80 ms (`12.5 Hz`) perceive -> think -> safety-gate -> speak tick.
@@ -198,7 +467,7 @@ pub fn FullDuplexVoiceSession.process_tick(
         }
     }
 
-    // 3. Stateful KV-cache Omni-LM step.
+    // 3. Stateful 3-modality KV-cache Omni-LM step (fuses visual embedding when `len == d_model`).
     let in_text_id = if s.pending_head < s.pending_text_ids.len() {
         let tok = s.pending_text_ids[s.pending_head]
         s.pending_head += 1
@@ -207,11 +476,17 @@ pub fn FullDuplexVoiceSession.process_tick(
         s.last_text_id
     }
 
-    let lm_out = s.lm.step_tick(
+    let lm_d = s.lm.config().d_model
+    let lm_vis: Option<Vec<f64>> = match vision_signal {
+        .Some(v) => if v.len() == lm_d { .Some(consider_blood.math.clone_vec(v)) } else { .None },
+        .None => .None,
+    }
+    let lm_out = s.lm.step_tick_with_vision(
         mut s.cache,
         in_text_id,
         user_audio_codes,
         s.prev_agent_audio_codes,
+        lm_vis,
         s.extra_rule_steps,
         s.sampling,
     )
@@ -243,6 +518,7 @@ pub fn FullDuplexVoiceSession.process_tick(
     } else {
         step_out.circuit_breaker.veto_intensity
     }
+    s.last_veto_intensity = effective_veto
 
     let final_policy = if step_out.duplex.policy == .EmergencyInterrupt
         || effective_veto >= s.tau_emergency
@@ -288,6 +564,11 @@ pub fn FullDuplexVoiceSession.process_tick(
         anokhin_surprise: step_out.anokhin_surprise,
         user_speaking,
         echo_correlation: echo_corr,
+        vision_motion_delta: 0.0,
+        vision_cache_hit_rate: 0.0,
+        vision_salience: 0.0,
+        vision_fovea_w: 0,
+        vision_fovea_h: 0,
         duplex_probs: lm_out.duplex_probs,
         kv_cache_len: s.cache.active_len(),
         emitted_text_id: lm_out.text_id,

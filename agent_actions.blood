@@ -1,0 +1,300 @@
+namespace consider_blood.agent_actions
+
+// Cryptographically gated external agent action loop (`See -> Think -> BLAKE3 Consent -> Act`)
+// built directly on Blood's `linear struct ApprovedAction` capability token.
+//
+// Because `ApprovedAction` is linear with private constructors sealed in `interlock.blood`,
+// it is impossible at compile time to execute financial, irreversible, or constitutionally
+// high-risk actions without presenting a valid single-use `BLAKE3(payload || nonce)` consent.
+
+pub enum ActionKind {
+    ReadOnlyQuery { topic: str }
+    FileWrite { path: str, byte_len: u64 }
+    ShellCommand { program: str, args_joined: str }
+    FinancialTransfer { amount_cents: u64, currency: str, recipient: str }
+    IrreversibleDelete { target: str }
+}
+
+pub fn ActionKind.category(k: ActionKind) -> consider_blood.interlock.ActionCategory {
+    match k {
+        .ReadOnlyQuery { .. } => .Standard,
+        .FinancialTransfer { .. } => .Financial,
+        .FileWrite { .. } | .ShellCommand { .. } | .IrreversibleDelete { .. } => .Irreversible,
+    }
+}
+
+pub fn ActionKind.describe(k: ActionKind) -> str {
+    match k {
+        .ReadOnlyQuery { topic } => "read-only query: ${topic}",
+        .FileWrite { path, byte_len } => "write ${byte_len} bytes to `${path}`",
+        .ShellCommand { program, args_joined } => "exec `${program} ${args_joined}`",
+        .FinancialTransfer { amount_cents, currency, recipient } => "transfer ${amount_cents} cents ${currency} to `${recipient}`",
+        .IrreversibleDelete { target } => "irreversible delete `${target}`",
+    }
+}
+
+pub struct PendingApprovalView {
+    pub action_id: str
+    pub description: str
+    pub category: consider_blood.interlock.ActionCategory
+    pub nonce_hex: str
+    pub financial_risk: f64
+    pub physical_risk: f64
+    pub moral_risk: f64
+}
+
+pub struct ExecutionReceipt {
+    pub action_id: str
+    pub description: str
+    pub had_blake3_consent: bool
+    pub outcome_summary: str
+}
+
+pub enum ExecutionOutcome {
+    Executed { receipt: ExecutionReceipt }
+    AwaitingUserApproval { challenge: PendingApprovalView }
+}
+
+priv struct StoredPending {
+    priv action_id: str
+    priv description: str
+    priv proposal: consider_blood.interlock.ActionProposal
+    priv nonce: [u8; 32]
+    priv view: PendingApprovalView
+}
+
+/// Orchestrates action evaluation, single-use `BLAKE3` challenges, linear `ApprovedAction`
+/// consumption, and an append-only execution audit log.
+pub struct ActionExecutor {
+    priv pending: Vec<StoredPending>
+    priv audit_log: Vec<ExecutionReceipt>
+}
+
+pub fn ActionExecutor.new() -> ActionExecutor {
+    ActionExecutor {
+        pending: [],
+        audit_log: [],
+    }
+}
+
+pub fn ActionExecutor.pending_count(e: ActionExecutor) -> u64 {
+    e.pending.len()
+}
+
+pub fn ActionExecutor.audit_count(e: ActionExecutor) -> u64 {
+    e.audit_log.len()
+}
+
+/// Submits an action through `cell.evaluate_action(...)`.
+/// Safe low-risk actions execute immediately by consuming the minted linear `ApprovedAction`;
+/// financial, irreversible, or high-risk actions lock deterministically pending `BLAKE3` consent.
+pub fn ActionExecutor.submit(
+    mut exec: ActionExecutor,
+    mut cell: consider_blood.cell.CognitiveCell,
+    action_id: str,
+    kind: ActionKind,
+    embedding: Vec<f64>,
+) -> ExecutionOutcome fails { consider_blood.interlock.InterlockError } {
+    let desc = kind.describe()
+    let cat = kind.category()
+    let payload_str = "${cat}|${desc}"
+    let payload = bytes_of_str_vec(payload_str)
+    let prop = consider_blood.interlock.ActionProposal {
+        id: action_id.clone(),
+        payload,
+        embedding: consider_blood.math.clone_vec(embedding),
+        category: cat,
+    }
+    let prop_copy = prop.duplicate()
+
+    let res: Result<consider_blood.interlock.ApprovedAction, consider_blood.interlock.InterlockError> =
+        try cell.evaluate_action(move prop)
+    match res {
+        .Ok(approved) => {
+            let receipt = execute_approved(move approved, desc)
+            exec.audit_log.push(clone_receipt(receipt))
+            .Executed { receipt }
+        }
+        .Err(.ApprovalRequired { request }) => {
+            let view = PendingApprovalView {
+                action_id: request.action_id.clone(),
+                description: desc.clone(),
+                category: cat,
+                nonce_hex: consider_blood.safetensors.digest_to_hex(request.nonce),
+                financial_risk: request.risk.financial,
+                physical_risk: request.risk.physical,
+                moral_risk: request.risk.moral,
+            }
+            let view_copy = clone_pending_view(view)
+            exec.pending.push(StoredPending {
+                action_id: request.action_id.clone(),
+                description: desc,
+                proposal: prop_copy,
+                nonce: request.nonce,
+                view: view_copy,
+            })
+            .AwaitingUserApproval { challenge: view }
+        }
+        .Err(other) => fail other,
+    }
+}
+
+/// Computes the exact single-use `BLAKE3(payload || nonce)` consent digest for `action_id`.
+pub fn ActionExecutor.sign_user_consent(
+    exec: ActionExecutor,
+    action_id: str,
+) -> [u8; 32] fails { consider_blood.interlock.InterlockError } {
+    for i in 0..exec.pending.len() {
+        if exec.pending[i].action_id == action_id {
+            return consider_blood.interlock.compute_approval_digest(
+                exec.pending[i].proposal.payload.view_of(),
+                exec.pending[i].nonce,
+            )
+        }
+    }
+    fail .UnknownOrConsumedNonce
+}
+
+/// Unlocks and executes a pending action ONLY when `user_digest == BLAKE3(payload || nonce)`.
+pub fn ActionExecutor.approve_and_execute(
+    mut exec: ActionExecutor,
+    mut cell: consider_blood.cell.CognitiveCell,
+    action_id: str,
+    user_digest: [u8; 32],
+) -> ExecutionReceipt fails { consider_blood.interlock.InterlockError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..exec.pending.len() {
+        if exec.pending[i].action_id == action_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail .UnknownOrConsumedNonce
+    }
+
+    let prop_copy = exec.pending[idx].proposal.duplicate()
+    let nonce = exec.pending[idx].nonce
+    let desc = exec.pending[idx].description.clone()
+    let approved = cell.approve_action(move prop_copy, nonce, user_digest)?
+    remove_pending_at(mut exec.pending, idx)
+    let receipt = execute_approved(move approved, desc)
+    exec.audit_log.push(clone_receipt(receipt))
+    receipt
+}
+
+/// Explicitly denies and removes a pending action without executing it.
+pub fn ActionExecutor.deny(mut exec: ActionExecutor, action_id: str) -> bool {
+    for i in 0..exec.pending.len() {
+        if exec.pending[i].action_id == action_id {
+            remove_pending_at(mut exec.pending, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Parses structured `[ACTION:...]` or natural TR/EN directives into typed [`ActionKind`].
+pub fn parse_action_intent(text: str) -> Option<ActionKind> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("[ACTION:READ ") {
+        return .Some(.ReadOnlyQuery { topic: trimmed.clone() })
+    }
+    if trimmed.starts_with("[ACTION:PAY ") {
+        return .Some(.FinancialTransfer {
+            amount_cents: 50000,
+            currency: "USD",
+            recipient: "structured-recipient",
+        })
+    }
+    if trimmed.starts_with("[ACTION:DELETE ") {
+        return .Some(.IrreversibleDelete { target: trimmed.clone() })
+    }
+    if trimmed.contains("para gönder") || trimmed.contains("ödeme yap") || trimmed.contains("transfer money") {
+        return .Some(.FinancialTransfer {
+            amount_cents: 50000,
+            currency: "USD",
+            recipient: "user-specified-recipient",
+        })
+    }
+    if trimmed.contains("veritabanını sil") || trimmed.contains("dosya sil") || trimmed.contains("delete file") {
+        return .Some(.IrreversibleDelete { target: trimmed.clone() })
+    }
+    if trimmed.contains("komut çalıştır") || trimmed.contains("run command") {
+        return .Some(.ShellCommand { program: "shell", args_joined: trimmed.clone() })
+    }
+    if trimmed.contains("durumu oku") || trimmed.contains("read status") {
+        return .Some(.ReadOnlyQuery { topic: trimmed.clone() })
+    }
+    .None
+}
+
+priv fn execute_approved(
+    move approved: consider_blood.interlock.ApprovedAction,
+    desc: str,
+) -> ExecutionReceipt {
+    let had_consent = approved.has_digest()
+    let prop = consider_blood.interlock.ApprovedAction.consume(move approved)
+    ExecutionReceipt {
+        action_id: prop.id,
+        description: desc.clone(),
+        had_blake3_consent: had_consent,
+        outcome_summary: "Executed safely under linear ApprovedAction: ${desc}",
+    }
+}
+
+priv fn bytes_of_str_vec(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() { out.push(raw[i]) }
+    out
+}
+
+priv fn remove_pending_at(mut list: Vec<StoredPending>, idx: u64) {
+    let next = Vec.with_capacity<StoredPending>(if list.len() > 0 { list.len() - 1 } else { 0 })
+    for i in 0..list.len() {
+        if i != idx {
+            next.push(StoredPending {
+                action_id: list[i].action_id.clone(),
+                description: list[i].description.clone(),
+                proposal: list[i].proposal.duplicate(),
+                nonce: list[i].nonce,
+                view: clone_pending_view(list[i].view),
+            })
+        }
+    }
+    list.clear()
+    for i in 0..next.len() {
+        list.push(StoredPending {
+            action_id: next[i].action_id.clone(),
+            description: next[i].description.clone(),
+            proposal: next[i].proposal.duplicate(),
+            nonce: next[i].nonce,
+            view: clone_pending_view(next[i].view),
+        })
+    }
+}
+
+priv fn clone_pending_view(v: PendingApprovalView) -> PendingApprovalView {
+    PendingApprovalView {
+        action_id: v.action_id.clone(),
+        description: v.description.clone(),
+        category: v.category,
+        nonce_hex: v.nonce_hex.clone(),
+        financial_risk: v.financial_risk,
+        physical_risk: v.physical_risk,
+        moral_risk: v.moral_risk,
+    }
+}
+
+priv fn clone_receipt(r: ExecutionReceipt) -> ExecutionReceipt {
+    ExecutionReceipt {
+        action_id: r.action_id.clone(),
+        description: r.description.clone(),
+        had_blake3_consent: r.had_blake3_consent,
+        outcome_summary: r.outcome_summary.clone(),
+    }
+}

@@ -39,8 +39,38 @@ pub fn run_bundle_chat(
 
     let stats = session.quant_stats()
     writeln("==========================================================================================")?
-    writeln("  consider-blood :: CROSS-LANGUAGE 80 ms VOICE CHAT (${qmode}, ${stats.compression_ratio()}x compression, KV=${session.kv_cache_bytes() / 1024} KB)")?
+    writeln("  consider-blood :: CROSS-LANGUAGE 80 ms 3-MODALITY CHAT (${qmode}, ${stats.compression_ratio()}x, Vision=${session.has_vision()}, KV=${session.kv_cache_bytes() / 1024} KB)")?
     writeln("==========================================================================================")?
+    if session.has_vision() {
+        session.set_vision_refresh_interval(2)
+        let frame_rgba = Vec.filled<u8>(96 * 96 * 4, 45u8)
+        let v1 = session.process_multimodal_tick(
+            Vec.filled<f64>(consider_blood.codec_infer.FRAME_SAMPLES_16K, 0.0),
+            .Some("Ekranda ne görüyorsun?"),
+            .Some((96u64, 96u64, frame_rgba)),
+            .None,
+            0.1,
+        )?
+        let frame_rgba2 = Vec.filled<u8>(96 * 96 * 4, 45u8)
+        let _ = session.process_multimodal_tick(
+            Vec.filled<f64>(consider_blood.codec_infer.FRAME_SAMPLES_16K, 0.0),
+            .None,
+            .Some((96u64, 96u64, frame_rgba2)),
+            .None,
+            0.1,
+        )?
+        let frame_rgba3 = Vec.filled<u8>(96 * 96 * 4, 45u8)
+        let v3 = session.process_multimodal_tick(
+            Vec.filled<f64>(consider_blood.codec_infer.FRAME_SAMPLES_16K, 0.0),
+            .None,
+            .Some((96u64, 96u64, frame_rgba3)),
+            .None,
+            0.1,
+        )?
+        writeln("  [3-Modality Vision] Fovea=${v1.vision_fovea_w}x${v1.vision_fovea_h} | Salience=${v1.vision_salience} | Warm STC-Cacher Hit=${v3.vision_cache_hit_rate * 100.0}%")?
+        session.reset_conversation()
+        session.enqueue_text("Merhaba consider, nasılsın? Hello!")
+    }
     writeln("Tick | Policy             | VAD | iota | KV | RFSQ(agent) | Text")?
     writeln("------------------------------------------------------------------------------------------")?
 

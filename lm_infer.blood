@@ -65,11 +65,13 @@ pub struct LmTickOutput {
     pub hidden_state: Vec<f64>
 }
 
-/// Per-layer sliding-window KV-cache `[num_heads][max_seq_len][head_dim]`.
+/// Per-layer StreamingVLM Attention-Sink KV-cache `[num_heads][max_seq_len][head_dim]`.
+/// Preserves the first `sink_tokens` anchor slots untouched when rolling past `max_seq_len`.
 pub struct LayerKvCache {
     pub num_heads: u64
     pub head_dim: u64
     pub max_seq_len: u64
+    pub sink_tokens: u64
     pub len: u64
     pub k: Vec<f64>
     pub v: Vec<f64>
@@ -77,11 +79,13 @@ pub struct LayerKvCache {
 
 pub fn LayerKvCache.new(num_heads: u64, head_dim: u64, max_seq_len: u64) -> LayerKvCache {
     let msl = if max_seq_len == 0 { 1 } else { max_seq_len }
+    let sinks = if msl / 2 < 4 { msl / 2 } else { 4 }
     let cap = num_heads * msl * head_dim
     LayerKvCache {
         num_heads,
         head_dim,
         max_seq_len: msl,
+        sink_tokens: sinks,
         len: 0,
         k: Vec.filled<f64>(cap, 0.0),
         v: Vec.filled<f64>(cap, 0.0),
@@ -95,9 +99,13 @@ pub fn LayerKvCache.reset(mut c: LayerKvCache) {
 pub fn LayerKvCache.push(mut c: LayerKvCache, k_step: Vec<f64>, v_step: Vec<f64>) {
     let stride = c.max_seq_len * c.head_dim
     if c.len == c.max_seq_len {
-        let shift_elems = (c.max_seq_len - 1) * c.head_dim
+        // StreamingVLM Attention-Sink eviction: preserve anchor slots `0..sink_tokens`,
+        // shift only the rolling tail `sink_tokens..max_seq_len` left by 1 slot!
+        let keep_sinks = if c.sink_tokens < c.max_seq_len - 1 { c.sink_tokens } else { c.max_seq_len - 1 }
+        let start_elem = keep_sinks * c.head_dim
+        let shift_elems = (c.max_seq_len - 1 - keep_sinks) * c.head_dim
         for h in 0..c.num_heads {
-            let base = h * stride
+            let base = h * stride + start_elem
             for i in 0..shift_elems {
                 c.k[base + i] = c.k[base + i + c.head_dim]
                 c.v[base + i] = c.v[base + i + c.head_dim]
@@ -525,6 +533,29 @@ pub fn OmniLmEngine.step_tick(
     extra_rule_steps: u64,
     sampling: SamplingConfig,
 ) -> LmTickOutput {
+    eng.step_tick_with_vision(
+        mut cache,
+        text_id,
+        user_audio_codes,
+        agent_audio_codes,
+        .None,
+        extra_rule_steps,
+        sampling,
+    )
+}
+
+/// Runs a single 80 ms 3-modality stateful KV-cache streaming step fusing optional
+/// `ConsiderVisionEncoder` `[d_model]` pooled visual embeddings directly into the Thinker.
+pub fn OmniLmEngine.step_tick_with_vision(
+    mut eng: OmniLmEngine,
+    mut cache: OmniKvCache,
+    text_id: u32,
+    user_audio_codes: Vec<u32>,
+    agent_audio_codes: Vec<u32>,
+    vision_embed: Option<Vec<f64>>,
+    extra_rule_steps: u64,
+    sampling: SamplingConfig,
+) -> LmTickOutput {
     let d = eng.cfg.d_model
     let m = eng.cfg.mhc_streams
 
@@ -539,7 +570,7 @@ pub fn OmniLmEngine.step_tick(
         ))
     }
 
-    // 1. Fuse Text + User RFSQ (STT) + Agent RFSQ (z_{t-1}^{self}) embeddings.
+    // 1. Fuse Text + User RFSQ (STT) + Agent RFSQ (z_{t-1}^{self}) + optional Vision embeddings.
     let fused = eng.text_embed.lookup_copy(text_id)
     let n_u = if user_audio_codes.len() < eng.user_audio_embeds.len() {
         user_audio_codes.len()
@@ -556,6 +587,13 @@ pub fn OmniLmEngine.step_tick(
     }
     for k in 0..n_a {
         eng.agent_audio_embeds[k].add_into(agent_audio_codes[k], mut fused)
+    }
+    if vision_embed is .Some(vis) {
+        if vis.len() == d {
+            for j in 0..d {
+                fused[j] += vis[j]
+            }
+        }
     }
 
     let streams = Vec.with_capacity<f64>(m * d)

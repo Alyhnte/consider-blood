@@ -1,0 +1,1399 @@
+namespace consider_blood.vision_infer
+
+// Pure-Blood Foveated Dual-Stream Visual Preprocessor (true `1:1` Fovea + Area-Average Box
+// anti-aliased Global + optional 3x3 Unsharp Mask), STC-Cacher / StreamingTOM
+// `TemporalDeltaPatchCache` (>90% static patch reuse), and `StreamingVisionEngine` (`FP32` / `INT8`)
+// loading `vision.safetensors` + `vision_config.json` + `vision.blake3` directly from Rust/PyTorch.
+
+pub const VISION_BLAKE3_DOMAIN: str = "consider::vision-safetensors-v1"
+
+/// Configuration for Foveated Dual-Stream preprocessing (`1:1` Fovea + Area-Box Global).
+@derive(Copy, Show)
+pub struct FoveaConfig {
+    pub stream_size: u64
+    pub fovea_crop_ratio: f64
+    pub motion_pixel_threshold: f64
+    pub native_1to1: bool
+    pub area_downsample_global: bool
+    pub unsharp_amount: f64
+}
+
+pub fn FoveaConfig.default_with_size(stream_size: u64) -> FoveaConfig {
+    FoveaConfig {
+        stream_size,
+        fovea_crop_ratio: 0.35,
+        motion_pixel_threshold: 0.06,
+        native_1to1: true,
+        area_downsample_global: true,
+        unsharp_amount: 0.25,
+    }
+}
+
+pub struct FoveatedFrame {
+    pub global_chw: Vec<f64>
+    pub fovea_chw: Vec<f64>
+    pub stream_size: u64
+    pub motion_delta: f64
+    pub fovea_x: u64
+    pub fovea_y: u64
+    pub fovea_w: u64
+    pub fovea_h: u64
+    pub fovea_cx: f64
+    pub fovea_cy: f64
+}
+
+/// Stateful Foveated Dual-Stream preprocessor tracking inter-frame motion centroids.
+pub struct FoveatedDualStreamPreprocessor {
+    priv cfg: FoveaConfig
+    priv prev_global_chw: Option<Vec<f64>>
+    priv last_cx: f64
+    priv last_cy: f64
+}
+
+pub fn FoveatedDualStreamPreprocessor.new(cfg: FoveaConfig) -> FoveatedDualStreamPreprocessor fails { consider_blood.error.CoreError } {
+    if cfg.stream_size < 8 || cfg.stream_size % 8 != 0 {
+        fail .InvalidConfig { msg: "FoveaConfig::stream_size must be >= 8 and divisible by 8" }
+    }
+    FoveatedDualStreamPreprocessor {
+        cfg,
+        prev_global_chw: .None,
+        last_cx: 0.5,
+        last_cy: 0.5,
+    }
+}
+
+pub fn FoveatedDualStreamPreprocessor.config(p: FoveatedDualStreamPreprocessor) -> FoveaConfig {
+    p.cfg
+}
+
+pub fn FoveatedDualStreamPreprocessor.reset(mut p: FoveatedDualStreamPreprocessor) {
+    p.prev_global_chw = .None
+    p.last_cx = 0.5
+    p.last_cy = 0.5
+}
+
+pub fn FoveatedDualStreamPreprocessor.process_rgb(
+    mut p: FoveatedDualStreamPreprocessor,
+    width: u64,
+    height: u64,
+    rgb: Vec<u8>,
+    explicit_focus: Option<(f64, f64)>,
+) -> FoveatedFrame fails { consider_blood.error.CoreError } {
+    let expected = width * height * 3
+    if width == 0 || height == 0 || rgb.len() != expected {
+        fail .DimensionMismatch { expected, actual: rgb.len() }
+    }
+    p.process_packed(width, height, rgb, 3, false, explicit_focus)
+}
+
+pub fn FoveatedDualStreamPreprocessor.process_rgba(
+    mut p: FoveatedDualStreamPreprocessor,
+    width: u64,
+    height: u64,
+    rgba: Vec<u8>,
+    is_bgra: bool,
+    explicit_focus: Option<(f64, f64)>,
+) -> FoveatedFrame fails { consider_blood.error.CoreError } {
+    let expected = width * height * 4
+    if width == 0 || height == 0 || rgba.len() != expected {
+        fail .DimensionMismatch { expected, actual: rgba.len() }
+    }
+    p.process_packed(width, height, rgba, 4, is_bgra, explicit_focus)
+}
+
+priv fn FoveatedDualStreamPreprocessor.process_packed(
+    mut p: FoveatedDualStreamPreprocessor,
+    width: u64,
+    height: u64,
+    buf: Vec<u8>,
+    stride_bytes: u64,
+    is_bgra: bool,
+    explicit_focus: Option<(f64, f64)>,
+) -> FoveatedFrame {
+    let s = p.cfg.stream_size
+    let global_raw = resample_crop_chw(
+        buf,
+        width,
+        height,
+        stride_bytes,
+        is_bgra,
+        0,
+        0,
+        width,
+        height,
+        s,
+        p.cfg.area_downsample_global,
+    )
+
+    let (motion_delta, detected): (f64, Option<(f64, f64)>) = match p.prev_global_chw {
+        .Some(prev) => compute_motion_centroid(prev, global_raw, s, p.cfg.motion_pixel_threshold),
+        .None => (1.0f64, Option.None<(f64, f64)>),
+    }
+
+    let (cx, cy) = match explicit_focus {
+        .Some((fx, fy)) => (std.f64.clamp(fx, 0.0, 1.0), std.f64.clamp(fy, 0.0, 1.0)),
+        .None => match detected {
+            .Some((dx, dy)) => (0.25 * p.last_cx + 0.75 * dx, 0.25 * p.last_cy + 0.75 * dy),
+            .None => (p.last_cx, p.last_cy),
+        },
+    }
+
+    p.last_cx = cx
+    p.last_cy = cy
+
+    let global_chw = if p.cfg.unsharp_amount > 0.0 && (width > s || height > s) {
+        let sharp = apply_unsharp_mask_chw(global_raw, s, p.cfg.unsharp_amount)
+        p.prev_global_chw = .Some(global_raw)
+        sharp
+    } else {
+        p.prev_global_chw = .Some(consider_blood.math.clone_vec(global_raw))
+        global_raw
+    }
+
+    let (x0, y0, cw, ch) = compute_crop_box(width, height, cx, cy, p.cfg.fovea_crop_ratio, s, p.cfg.native_1to1)
+    let fovea_chw = resample_crop_chw(
+        buf,
+        width,
+        height,
+        stride_bytes,
+        is_bgra,
+        x0,
+        y0,
+        cw,
+        ch,
+        s,
+        p.cfg.area_downsample_global,
+    )
+
+    FoveatedFrame {
+        global_chw,
+        fovea_chw,
+        stream_size: s,
+        motion_delta,
+        fovea_x: x0,
+        fovea_y: y0,
+        fovea_w: cw,
+        fovea_h: ch,
+        fovea_cx: cx,
+        fovea_cy: cy,
+    }
+}
+
+priv fn compute_crop_box(
+    width: u64,
+    height: u64,
+    cx: f64,
+    cy: f64,
+    ratio: f64,
+    stream_size: u64,
+    native_1to1: bool,
+) -> (u64, u64, u64, u64) {
+    let min_wh = if width < height { width } else { height }
+    let side: u64 = if native_1to1 {
+        let m = if stream_size < min_wh { stream_size } else { min_wh }
+        if m == 0 { 1 } else { m }
+    } else {
+        let base_f = std.f64.round(min_wh.to_f64() * std.f64.clamp(ratio, 0.1, 1.0))
+        let base_u = if base_f < 1.0 { 1u64 } else { base_f.to_u64() }
+        let min_s = if stream_size < min_wh { stream_size } else { min_wh }
+        if base_u > min_s { base_u } else { if min_s == 0 { 1 } else { min_s } }
+    }
+    let cw = if side < width { side } else { width }
+    let ch = if side < height { side } else { height }
+    let cx_i = std.f64.round(cx * width.to_f64()).to_i64()
+    let cy_i = std.f64.round(cy * height.to_f64()).to_i64()
+    let max_x0 = (width - cw).to_i64()
+    let max_y0 = (height - ch).to_i64()
+    let raw_x0 = cx_i - (cw / 2).to_i64()
+    let raw_y0 = cy_i - (ch / 2).to_i64()
+    let x0 = if raw_x0 < 0 { 0u64 } else if raw_x0 > max_x0 { max_x0.to_u64() } else { raw_x0.to_u64() }
+    let y0 = if raw_y0 < 0 { 0u64 } else if raw_y0 > max_y0 { max_y0.to_u64() } else { raw_y0.to_u64() }
+    (x0, y0, cw, ch)
+}
+
+priv fn compute_motion_centroid(
+    prev_chw: Vec<f64>,
+    curr_chw: Vec<f64>,
+    s: u64,
+    threshold: f64,
+) -> (f64, Option<(f64, f64)>) {
+    let plane = s * s
+    let total_diff = 0.0
+    let weight_sum = 0.0
+    let wx_sum = 0.0
+    let wy_sum = 0.0
+    let thr = threshold * 2.0
+
+    for y in 0..s {
+        for x in 0..s {
+            let idx = y * s + x
+            let dr = std.f64.abs(curr_chw[idx] - prev_chw[idx])
+            let dg = std.f64.abs(curr_chw[plane + idx] - prev_chw[plane + idx])
+            let db = std.f64.abs(curr_chw[2 * plane + idx] - prev_chw[2 * plane + idx])
+            let diff = (dr + dg + db) / 3.0
+            total_diff += diff
+            if diff > thr {
+                let w = diff - thr
+                weight_sum += w
+                wx_sum += w * ((x.to_f64() + 0.5) / s.to_f64())
+                wy_sum += w * ((y.to_f64() + 0.5) / s.to_f64())
+            }
+        }
+    }
+
+    let denom = if plane == 0 { 1.0 } else { plane.to_f64() }
+    let mean_delta = std.f64.clamp((total_diff / denom) * 0.5, 0.0, 1.0)
+    if weight_sum > 1e-6 {
+        (mean_delta, .Some((std.f64.clamp(wx_sum / weight_sum, 0.0, 1.0), std.f64.clamp(wy_sum / weight_sum, 0.0, 1.0))))
+    } else {
+        (mean_delta, .None)
+    }
+}
+
+priv fn resample_crop_chw(
+    src: Vec<u8>,
+    src_w: u64,
+    src_h: u64,
+    stride_bytes: u64,
+    is_bgra: bool,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    dst_s: u64,
+    use_area_box: bool,
+) -> Vec<f64> {
+    if cw == dst_s && ch == dst_s {
+        return copy_exact_1to1_chw(src, src_w, stride_bytes, is_bgra, x0, y0, dst_s)
+    }
+    if use_area_box && (cw > dst_s || ch > dst_s) {
+        return resize_crop_area_box_chw(src, src_w, src_h, stride_bytes, is_bgra, x0, y0, cw, ch, dst_s)
+    }
+    resize_crop_bilinear_chw(src, src_w, src_h, stride_bytes, is_bgra, x0, y0, cw, ch, dst_s)
+}
+
+priv fn copy_exact_1to1_chw(
+    src: Vec<u8>,
+    src_w: u64,
+    stride_bytes: u64,
+    is_bgra: bool,
+    x0: u64,
+    y0: u64,
+    dst_s: u64,
+) -> Vec<f64> {
+    let plane = dst_s * dst_s
+    let out = Vec.filled<f64>(3 * plane, 0.0)
+    let r_off: u64 = if is_bgra { 2 } else { 0 }
+    let g_off: u64 = 1
+    let b_off: u64 = if is_bgra { 0 } else { 2 }
+    let inv = 1.0 / 127.5
+
+    for dy in 0..dst_s {
+        let src_row = ((y0 + dy) * src_w + x0) * stride_bytes
+        let dst_row = dy * dst_s
+        for dx in 0..dst_s {
+            let p = src_row + dx * stride_bytes
+            let idx = dst_row + dx
+            out[idx] = src[p + r_off].to_f64() * inv - 1.0
+            out[plane + idx] = src[p + g_off].to_f64() * inv - 1.0
+            out[2 * plane + idx] = src[p + b_off].to_f64() * inv - 1.0
+        }
+    }
+    out
+}
+
+priv fn resize_crop_area_box_chw(
+    src: Vec<u8>,
+    src_w: u64,
+    src_h: u64,
+    stride_bytes: u64,
+    is_bgra: bool,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    dst_s: u64,
+) -> Vec<f64> {
+    let plane = dst_s * dst_s
+    let out = Vec.filled<f64>(3 * plane, 0.0)
+    let r_off: u64 = if is_bgra { 2 } else { 0 }
+    let g_off: u64 = 1
+    let b_off: u64 = if is_bgra { 0 } else { 2 }
+    let scale_x = cw.to_f64() / dst_s.to_f64()
+    let scale_y = ch.to_f64() / dst_s.to_f64()
+    let inv_127 = 1.0 / 127.5
+    let x_max = if src_w > 0 { src_w - 1 } else { 0 }
+    let y_max = if src_h > 0 { src_h - 1 } else { 0 }
+
+    let ix0s = Vec.with_capacity<u64>(dst_s)
+    let ix1s = Vec.with_capacity<u64>(dst_s)
+    let w_lefts = Vec.with_capacity<f64>(dst_s)
+    let w_rights = Vec.with_capacity<f64>(dst_s)
+    let total_wxs = Vec.with_capacity<f64>(dst_s)
+
+    for dx in 0..dst_s {
+        let fx0 = x0.to_f64() + dx.to_f64() * scale_x
+        let raw_fx1 = x0.to_f64() + (dx + 1).to_f64() * scale_x
+        let fx1 = if raw_fx1 < src_w.to_f64() { raw_fx1 } else { src_w.to_f64() }
+        let f0_cl = if fx0 < 0.0 { 0.0 } else { std.f64.floor(fx0) }
+        let ix0_r = f0_cl.to_u64()
+        let ix0 = if ix0_r > x_max { x_max } else { ix0_r }
+        let f1_cl = std.f64.ceil(fx1)
+        let ix1_raw = if f1_cl <= 1.0 { 0u64 } else { f1_cl.to_u64() - 1 }
+        let ix1_c = if ix1_raw > x_max { x_max } else { ix1_raw }
+        let ix1 = if ix1_c < ix0 { ix0 } else { ix1_c }
+        let wl = if ix0 == ix1 {
+            let d = fx1 - fx0
+            if d > 1e-6 { d } else { 1e-6 }
+        } else {
+            std.f64.clamp((ix0.to_f64() + 1.0) - fx0, 0.0, 1.0)
+        }
+        let wr = if ix0 == ix1 {
+            0.0
+        } else {
+            std.f64.clamp(fx1 - ix1.to_f64(), 0.0, 1.0)
+        }
+        let interior: f64 = if ix1 > ix0 + 1 { (ix1 - (ix0 + 1)).to_f64() } else { 0.0 }
+        let tw = wl + interior + wr
+        ix0s.push(ix0)
+        ix1s.push(ix1)
+        w_lefts.push(wl)
+        w_rights.push(wr)
+        total_wxs.push(if tw > 1e-6 { tw } else { 1e-6 })
+    }
+
+    let acc_r = Vec.filled<f64>(dst_s, 0.0)
+    let acc_g = Vec.filled<f64>(dst_s, 0.0)
+    let acc_b = Vec.filled<f64>(dst_s, 0.0)
+
+    for dy in 0..dst_s {
+        let fy0 = y0.to_f64() + dy.to_f64() * scale_y
+        let raw_fy1 = y0.to_f64() + (dy + 1).to_f64() * scale_y
+        let fy1 = if raw_fy1 < src_h.to_f64() { raw_fy1 } else { src_h.to_f64() }
+        let y0_cl = if fy0 < 0.0 { 0.0 } else { std.f64.floor(fy0) }
+        let iy0_r = y0_cl.to_u64()
+        let iy0 = if iy0_r > y_max { y_max } else { iy0_r }
+        let y1_cl = std.f64.ceil(fy1)
+        let iy1_raw = if y1_cl <= 1.0 { 0u64 } else { y1_cl.to_u64() - 1 }
+        let iy1_c = if iy1_raw > y_max { y_max } else { iy1_raw }
+        let iy1 = if iy1_c < iy0 { iy0 } else { iy1_c }
+
+        for i in 0..dst_s {
+            acc_r[i] = 0.0
+            acc_g[i] = 0.0
+            acc_b[i] = 0.0
+        }
+        let total_wy = 0.0
+
+        for sy in iy0..(iy1 + 1) {
+            let wy = if iy0 == iy1 {
+                let d = fy1 - fy0
+                if d > 1e-6 { d } else { 1e-6 }
+            } else if sy == iy0 {
+                std.f64.clamp((iy0.to_f64() + 1.0) - fy0, 0.0, 1.0)
+            } else if sy == iy1 {
+                std.f64.clamp(fy1 - iy1.to_f64(), 0.0, 1.0)
+            } else {
+                1.0
+            }
+            total_wy += wy
+            let row_base = sy * src_w * stride_bytes
+
+            for dx in 0..dst_s {
+                let ix0 = ix0s[dx]
+                let ix1 = ix1s[dx]
+                let wl = w_lefts[dx]
+                let wr = w_rights[dx]
+                if ix0 == ix1 {
+                    let p = row_base + ix0 * stride_bytes
+                    let w = wy * wl
+                    acc_r[dx] += w * src[p + r_off].to_f64()
+                    acc_g[dx] += w * src[p + g_off].to_f64()
+                    acc_b[dx] += w * src[p + b_off].to_f64()
+                } else {
+                    let pl = row_base + ix0 * stride_bytes
+                    let sr = wl * src[pl + r_off].to_f64()
+                    let sg = wl * src[pl + g_off].to_f64()
+                    let sb = wl * src[pl + b_off].to_f64()
+                    if ix1 > ix0 + 1 {
+                        let ir: u64 = 0
+                        let ig: u64 = 0
+                        let ib: u64 = 0
+                        for sx in (ix0 + 1)..ix1 {
+                            let p = row_base + sx * stride_bytes
+                            ir += src[p + r_off].to_u64()
+                            ig += src[p + g_off].to_u64()
+                            ib += src[p + b_off].to_u64()
+                        }
+                        sr += ir.to_f64()
+                        sg += ig.to_f64()
+                        sb += ib.to_f64()
+                    }
+                    let pr = row_base + ix1 * stride_bytes
+                    sr += wr * src[pr + r_off].to_f64()
+                    sg += wr * src[pr + g_off].to_f64()
+                    sb += wr * src[pr + b_off].to_f64()
+                    acc_r[dx] += wy * sr
+                    acc_g[dx] += wy * sg
+                    acc_b[dx] += wy * sb
+                }
+            }
+        }
+
+        let dst_row = dy * dst_s
+        for dx in 0..dst_s {
+            let area = total_wy * total_wxs[dx]
+            let inv_area = 1.0 / (if area > 1e-6 { area } else { 1e-6 })
+            let idx = dst_row + dx
+            out[idx] = (acc_r[dx] * inv_area) * inv_127 - 1.0
+            out[plane + idx] = (acc_g[dx] * inv_area) * inv_127 - 1.0
+            out[2 * plane + idx] = (acc_b[dx] * inv_area) * inv_127 - 1.0
+        }
+    }
+    out
+}
+
+priv fn resize_crop_bilinear_chw(
+    src: Vec<u8>,
+    src_w: u64,
+    src_h: u64,
+    stride_bytes: u64,
+    is_bgra: bool,
+    x0: u64,
+    y0: u64,
+    cw: u64,
+    ch: u64,
+    dst_s: u64,
+) -> Vec<f64> {
+    let plane = dst_s * dst_s
+    let out = Vec.filled<f64>(3 * plane, 0.0)
+    let scale_x = cw.to_f64() / dst_s.to_f64()
+    let scale_y = ch.to_f64() / dst_s.to_f64()
+    let r_off: u64 = if is_bgra { 2 } else { 0 }
+    let g_off: u64 = 1
+    let b_off: u64 = if is_bgra { 0 } else { 2 }
+    let x_max = src_w - 1
+    let y_max = src_h - 1
+
+    for dy in 0..dst_s {
+        let sy_f = y0.to_f64() + (dy.to_f64() + 0.5) * scale_y - 0.5
+        let sy0_f = if sy_f < 0.0 { 0.0 } else { std.f64.floor(sy_f) }
+        let sy0 = if sy0_f.to_u64() > y_max { y_max } else { sy0_f.to_u64() }
+        let sy1 = if sy0 + 1 > y_max { y_max } else { sy0 + 1 }
+        let wy = std.f64.clamp(sy_f - sy0.to_f64(), 0.0, 1.0)
+
+        for dx in 0..dst_s {
+            let sx_f = x0.to_f64() + (dx.to_f64() + 0.5) * scale_x - 0.5
+            let sx0_f = if sx_f < 0.0 { 0.0 } else { std.f64.floor(sx_f) }
+            let sx0 = if sx0_f.to_u64() > x_max { x_max } else { sx0_f.to_u64() }
+            let sx1 = if sx0 + 1 > x_max { x_max } else { sx0 + 1 }
+            let wx = std.f64.clamp(sx_f - sx0.to_f64(), 0.0, 1.0)
+
+            let p00 = (sy0 * src_w + sx0) * stride_bytes
+            let p10 = (sy0 * src_w + sx1) * stride_bytes
+            let p01 = (sy1 * src_w + sx0) * stride_bytes
+            let p11 = (sy1 * src_w + sx1) * stride_bytes
+
+            let w00 = (1.0 - wx) * (1.0 - wy)
+            let w10 = wx * (1.0 - wy)
+            let w01 = (1.0 - wx) * wy
+            let w11 = wx * wy
+
+            let r = w00 * src[p00 + r_off].to_f64()
+                + w10 * src[p10 + r_off].to_f64()
+                + w01 * src[p01 + r_off].to_f64()
+                + w11 * src[p11 + r_off].to_f64()
+            let g = w00 * src[p00 + g_off].to_f64()
+                + w10 * src[p10 + g_off].to_f64()
+                + w01 * src[p01 + g_off].to_f64()
+                + w11 * src[p11 + g_off].to_f64()
+            let b = w00 * src[p00 + b_off].to_f64()
+                + w10 * src[p10 + b_off].to_f64()
+                + w01 * src[p01 + b_off].to_f64()
+                + w11 * src[p11 + b_off].to_f64()
+
+            let idx = dy * dst_s + dx
+            out[idx] = (r / 127.5) - 1.0
+            out[plane + idx] = (g / 127.5) - 1.0
+            out[2 * plane + idx] = (b / 127.5) - 1.0
+        }
+    }
+    out
+}
+
+/// Lightweight 3x3 unsharp mask applied ONLY to downsampled Global CHW tensors in `[-1, 1]`.
+pub fn apply_unsharp_mask_chw(chw: Vec<f64>, s: u64, amount: f64) -> Vec<f64> {
+    let plane = s * s
+    if s < 3 || amount <= 0.0 || chw.len() != 3 * plane {
+        return consider_blood.math.clone_vec(chw)
+    }
+    let out = Vec.filled<f64>(3 * plane, 0.0)
+    let inv16 = 1.0 / 16.0
+    for c in 0..3u64 {
+        let base = c * plane
+        for y in 0..s {
+            let ym = if y == 0 { 0 } else { y - 1 }
+            let yp = if y + 1 >= s { s - 1 } else { y + 1 }
+            for x in 0..s {
+                let xm = if x == 0 { 0 } else { x - 1 }
+                let xp = if x + 1 >= s { s - 1 } else { x + 1 }
+                let center = chw[base + y * s + x]
+                let blur = (chw[base + ym * s + xm]
+                    + 2.0 * chw[base + ym * s + x]
+                    + chw[base + ym * s + xp]
+                    + 2.0 * chw[base + y * s + xm]
+                    + 4.0 * center
+                    + 2.0 * chw[base + y * s + xp]
+                    + chw[base + yp * s + xm]
+                    + 2.0 * chw[base + yp * s + x]
+                    + chw[base + yp * s + xp])
+                    * inv16
+                out[base + y * s + x] = std.f64.clamp(center + amount * (center - blur), -1.0, 1.0)
+            }
+        }
+    }
+    out
+}
+
+/// Computes PSNR (dB) between two CHW tensors in `[-1, 1]`; returns `1000.0` when `MSE < 1e-12` (exact 1:1).
+pub fn compute_psnr_db(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0
+    }
+    let mse = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        mse += d * d
+    }
+    mse /= a.len().to_f64()
+    if mse < 1e-12 {
+        return 1000.0
+    }
+    20.0 * (std.f64.ln(2.0 / std.f64.sqrt(mse)) / 2.302585092994046)
+}
+
+/// Computes discrete 4-neighbor Laplacian RMS edge sharpness over luminance.
+pub fn compute_laplacian_sharpness(chw: Vec<f64>, s: u64) -> f64 {
+    let plane = s * s
+    if s < 3 || chw.len() != 3 * plane {
+        return 0.0
+    }
+    let luma = Vec.with_capacity<f64>(plane)
+    for i in 0..plane {
+        luma.push(0.299 * chw[i] + 0.587 * chw[plane + i] + 0.114 * chw[2 * plane + i])
+    }
+    let sq_sum = 0.0
+    let count: u64 = 0
+    for y in 1..(s - 1) {
+        for x in 1..(s - 1) {
+            let idx = y * s + x
+            let lap = 4.0 * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - s] - luma[idx + s]
+            sq_sum += lap * lap
+            count += 1
+        }
+    }
+    if count == 0 { 0.0 } else { std.f64.sqrt(sq_sum / count.to_f64()) }
+}
+
+/// Extracts non-overlapping `patch_size x patch_size` RGB patches in row-major `[N, 3*P*P]` order.
+pub fn extract_chw_patches(
+    chw: Vec<f64>,
+    stream_size: u64,
+    patch_size: u64,
+) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if patch_size == 0 || stream_size % patch_size != 0 {
+        fail .InvalidConfig { msg: "stream_size must be divisible by patch_size" }
+    }
+    let plane = stream_size * stream_size
+    if chw.len() != 3 * plane {
+        fail .DimensionMismatch { expected: 3 * plane, actual: chw.len() }
+    }
+    let grid = stream_size / patch_size
+    let out = Vec.with_capacity<f64>(grid * grid * 3 * patch_size * patch_size)
+    for py in 0..grid {
+        for px in 0..grid {
+            for c in 0..3u64 {
+                let c_base = c * plane
+                for dy in 0..patch_size {
+                    let row = c_base + (py * patch_size + dy) * stream_size + px * patch_size
+                    for dx in 0..patch_size {
+                        out.push(chw[row + dx])
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// STC-Cacher / StreamingTOM per-patch temporal delta cache skipping unchanged patches.
+@derive(Copy, Show)
+pub struct DeltaCacheStats {
+    pub total_patches: u64
+    pub reused_patches: u64
+    pub recomputed_patches: u64
+}
+
+pub fn DeltaCacheStats.hit_rate(s: DeltaCacheStats) -> f64 {
+    if s.total_patches == 0 { 0.0 } else { s.reused_patches.to_f64() / s.total_patches.to_f64() }
+}
+
+pub struct TemporalDeltaPatchCache {
+    priv num_patches: u64
+    priv patch_dim: u64
+    priv embed_dim: u64
+    priv change_threshold: f64
+    priv initialized: bool
+    priv prev_raw: Vec<f64>
+    priv cached_embeds: Vec<f64>
+}
+
+pub fn TemporalDeltaPatchCache.new(
+    num_patches: u64,
+    patch_dim: u64,
+    embed_dim: u64,
+    change_threshold: f64,
+) -> TemporalDeltaPatchCache fails { consider_blood.error.CoreError } {
+    if num_patches == 0 || patch_dim == 0 || embed_dim == 0 {
+        fail .InvalidConfig { msg: "TemporalDeltaPatchCache dimensions must be > 0" }
+    }
+    TemporalDeltaPatchCache {
+        num_patches,
+        patch_dim,
+        embed_dim,
+        change_threshold: if change_threshold < 0.0 { 0.0 } else { change_threshold },
+        initialized: false,
+        prev_raw: Vec.filled<f64>(num_patches * patch_dim, 0.0),
+        cached_embeds: Vec.filled<f64>(num_patches * embed_dim, 0.0),
+    }
+}
+
+pub fn TemporalDeltaPatchCache.reset(mut c: TemporalDeltaPatchCache) {
+    c.initialized = false
+}
+
+pub fn TemporalDeltaPatchCache.encode_with_stem(
+    mut c: TemporalDeltaPatchCache,
+    curr_patches: Vec<f64>,
+    patch_proj: consider_blood.quant.LinearLayer,
+    patch_refine: consider_blood.quant.LinearLayer,
+) -> (Vec<f64>, DeltaCacheStats) fails { consider_blood.error.CoreError } {
+    let expected = c.num_patches * c.patch_dim
+    if curr_patches.len() != expected {
+        fail .DimensionMismatch { expected, actual: curr_patches.len() }
+    }
+    let reused: u64 = 0
+    let recomputed: u64 = 0
+    let inv_p = 1.0 / c.patch_dim.to_f64()
+    let raw_buf = Vec.filled<f64>(c.patch_dim, 0.0)
+    let emb_buf = Vec.filled<f64>(c.embed_dim, 0.0)
+
+    for p in 0..c.num_patches {
+        let r_off = p * c.patch_dim
+        let e_off = p * c.embed_dim
+        let is_unchanged = if c.initialized {
+            let l1 = 0.0
+            for j in 0..c.patch_dim {
+                l1 += std.f64.abs(curr_patches[r_off + j] - c.prev_raw[r_off + j])
+            }
+            (l1 * inv_p) <= c.change_threshold
+        } else {
+            false
+        }
+
+        if is_unchanged {
+            reused += 1
+        } else {
+            for j in 0..c.patch_dim {
+                let v = curr_patches[r_off + j]
+                raw_buf[j] = v
+                c.prev_raw[r_off + j] = v
+            }
+            run_patch_stem(patch_proj, patch_refine, raw_buf, mut emb_buf)
+            for j in 0..c.embed_dim {
+                c.cached_embeds[e_off + j] = emb_buf[j]
+            }
+            recomputed += 1
+        }
+    }
+    c.initialized = true
+    (
+        consider_blood.math.clone_vec(c.cached_embeds),
+        DeltaCacheStats {
+            total_patches: c.num_patches,
+            reused_patches: reused,
+            recomputed_patches: recomputed,
+        },
+    )
+}
+
+/// Hyperparameter configuration mirroring Rust `cognitive_vision::VisionEncoderConfig`.
+@derive(Copy, Eq, Show)
+pub struct VisionEncoderConfig {
+    pub stream_size: u64
+    pub patch_size: u64
+    pub embed_dim: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub ffn_dim: u64
+    pub out_dim: u64
+}
+
+pub fn VisionEncoderConfig.tiny_test(out_dim: u64) -> VisionEncoderConfig {
+    VisionEncoderConfig {
+        stream_size: 32,
+        patch_size: 8,
+        embed_dim: 48,
+        num_layers: 2,
+        num_heads: 4,
+        ffn_dim: 96,
+        out_dim: if out_dim < 16 { 16 } else { out_dim },
+    }
+}
+
+pub fn VisionEncoderConfig.consider_vision_nano(out_dim: u64) -> VisionEncoderConfig {
+    VisionEncoderConfig {
+        stream_size: 64,
+        patch_size: 8,
+        embed_dim: 192,
+        num_layers: 4,
+        num_heads: 6,
+        ffn_dim: 512,
+        out_dim,
+    }
+}
+
+pub fn VisionEncoderConfig.consider_vision_hd(out_dim: u64) -> VisionEncoderConfig {
+    VisionEncoderConfig {
+        stream_size: 256,
+        patch_size: 16,
+        embed_dim: 256,
+        num_layers: 4,
+        num_heads: 8,
+        ffn_dim: 640,
+        out_dim,
+    }
+}
+
+pub fn VisionEncoderConfig.consider_vision_uhd(out_dim: u64) -> VisionEncoderConfig {
+    VisionEncoderConfig {
+        stream_size: 384,
+        patch_size: 16,
+        embed_dim: 384,
+        num_layers: 6,
+        num_heads: 8,
+        ffn_dim: 1024,
+        out_dim,
+    }
+}
+
+pub fn VisionEncoderConfig.grid_side(c: VisionEncoderConfig) -> u64 { c.stream_size / c.patch_size }
+pub fn VisionEncoderConfig.num_patches_per_stream(c: VisionEncoderConfig) -> u64 {
+    let g = c.grid_side()
+    g * g
+}
+pub fn VisionEncoderConfig.merged_grid_side(c: VisionEncoderConfig) -> u64 { c.grid_side() / 2 }
+pub fn VisionEncoderConfig.patch_raw_dim(c: VisionEncoderConfig) -> u64 { 3 * c.patch_size * c.patch_size }
+
+pub fn VisionEncoderConfig.validate(c: VisionEncoderConfig) fails { consider_blood.error.CoreError } {
+    if c.patch_size == 0 || c.stream_size < c.patch_size * 2 || c.stream_size % (c.patch_size * 2) != 0 {
+        fail .InvalidConfig { msg: "VisionEncoderConfig stream_size must be divisible by 2 * patch_size" }
+    }
+    if c.num_heads == 0 || c.embed_dim % c.num_heads != 0 {
+        fail .InvalidConfig { msg: "VisionEncoderConfig embed_dim must be divisible by num_heads" }
+    }
+    if (c.embed_dim / c.num_heads) % 4 != 0 {
+        fail .InvalidConfig { msg: "VisionEncoderConfig head_dim must be divisible by 4 for 2D-RoPE" }
+    }
+}
+
+pub struct VisionTickOutput {
+    pub pooled_embed: Vec<f64>
+    pub salience_prob: f64
+    pub motion_delta: f64
+    pub cache_hit_rate: f64
+    pub fovea_x: u64
+    pub fovea_y: u64
+    pub fovea_w: u64
+    pub fovea_h: u64
+    pub fovea_cx: f64
+    pub fovea_cy: f64
+}
+
+priv struct InferVisionBlock {
+    priv norm1_gamma: Vec<f64>
+    priv w_q: consider_blood.quant.LinearLayer
+    priv w_k: consider_blood.quant.LinearLayer
+    priv w_v: consider_blood.quant.LinearLayer
+    priv w_o: consider_blood.quant.LinearLayer
+    priv norm2_gamma: Vec<f64>
+    priv ffn_gate: consider_blood.quant.LinearLayer
+    priv ffn_up: consider_blood.quant.LinearLayer
+    priv ffn_down: consider_blood.quant.LinearLayer
+}
+
+/// Real-time stateful Foveated + Temporal-Delta-Cached Vision Engine (`FP32` or `INT8`)
+/// matching Rust `cognitive-vision` & `cognitive-infer::StreamingVisionEngine` numerically.
+pub struct StreamingVisionEngine {
+    priv cfg: VisionEncoderConfig
+    priv quant_mode: consider_blood.quant.QuantMode
+    priv quant_stats: consider_blood.quant.QuantStats
+    priv patch_proj: consider_blood.quant.LinearLayer
+    priv patch_refine: consider_blood.quant.LinearLayer
+    priv stream_embed: Vec<f64>
+    priv merge_proj: consider_blood.quant.LinearLayer
+    priv blocks: Vec<InferVisionBlock>
+    priv final_norm_gamma: Vec<f64>
+    priv out_proj: consider_blood.quant.LinearLayer
+    priv salience_head: consider_blood.quant.LinearLayer
+    priv rope_cos: Vec<f64>
+    priv rope_sin: Vec<f64>
+    priv head_dim: u64
+    priv preprocessor: FoveatedDualStreamPreprocessor
+    priv global_cache: TemporalDeltaPatchCache
+    priv fovea_cache: TemporalDeltaPatchCache
+}
+
+/// Loads and `BLAKE3`-verifies `vision.safetensors`, `vision_config.json`, `vision.blake3`
+/// produced by Rust `cognitive-train` or PyTorch `consider_hf`.
+pub fn StreamingVisionEngine.load_dir(
+    dir: str,
+    quant_mode: consider_blood.quant.QuantMode,
+) -> StreamingVisionEngine needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let st_bytes = std.sys.Fs.read("${dir}/vision.safetensors")?
+    let cfg_bytes = std.sys.Fs.read("${dir}/vision_config.json")?
+    let hash_bytes = std.sys.Fs.read("${dir}/vision.blake3")?
+    let cfg_json = std.text.from_utf8_slice(cfg_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 vision_config.json" }
+    }
+    let blake3_hex = std.text.from_utf8_slice(hash_bytes) catch {
+        _ => fail .InvalidData { msg: "non-UTF8 vision.blake3" }
+    }
+
+    consider_blood.safetensors.verify_bundle_blake3(VISION_BLAKE3_DOMAIN, cfg_json, st_bytes, blake3_hex)?
+
+    let cfg = parse_vision_config(cfg_json)?
+    cfg.validate()?
+    let st = consider_blood.safetensors.SafeTensorsFile.parse(st_bytes)?
+    let stats = consider_blood.quant.QuantStats.empty()
+
+    let patch_proj = load_vis_linear(st, "patch_proj", quant_mode, mut stats)?
+    let patch_refine = load_vis_linear(st, "patch_refine", quant_mode, mut stats)?
+    let stream_embed = st.get_tensor("stream_embed")?.data
+    let merge_proj = load_vis_linear(st, "merge_proj", quant_mode, mut stats)?
+
+    let blocks = Vec.with_capacity<InferVisionBlock>(cfg.num_layers)
+    for l in 0..cfg.num_layers {
+        let p = "blocks.${l}"
+        blocks.push(InferVisionBlock {
+            norm1_gamma: st.get_tensor("${p}.norm1.gamma")?.data,
+            w_q: load_vis_linear(st, "${p}.w_q", quant_mode, mut stats)?,
+            w_k: load_vis_linear(st, "${p}.w_k", quant_mode, mut stats)?,
+            w_v: load_vis_linear(st, "${p}.w_v", quant_mode, mut stats)?,
+            w_o: load_vis_linear(st, "${p}.w_o", quant_mode, mut stats)?,
+            norm2_gamma: st.get_tensor("${p}.norm2.gamma")?.data,
+            ffn_gate: load_vis_linear(st, "${p}.ffn_gate", quant_mode, mut stats)?,
+            ffn_up: load_vis_linear(st, "${p}.ffn_up", quant_mode, mut stats)?,
+            ffn_down: load_vis_linear(st, "${p}.ffn_down", quant_mode, mut stats)?,
+        })
+    }
+
+    let final_norm_gamma = st.get_tensor("final_norm.gamma")?.data
+    let out_proj = load_vis_linear(st, "out_proj", quant_mode, mut stats)?
+    let salience_head = load_vis_linear(st, "salience_head", quant_mode, mut stats)?
+
+    let head_dim = cfg.embed_dim / cfg.num_heads
+    let (rope_cos, rope_sin) = build_2d_rope_tables(cfg.merged_grid_side(), head_dim)
+    let preprocessor = FoveatedDualStreamPreprocessor.new(FoveaConfig.default_with_size(cfg.stream_size))?
+    let n_p = cfg.num_patches_per_stream()
+    let p_dim = cfg.patch_raw_dim()
+    let global_cache = TemporalDeltaPatchCache.new(n_p, p_dim, cfg.embed_dim, 0.025)?
+    let fovea_cache = TemporalDeltaPatchCache.new(n_p, p_dim, cfg.embed_dim, 0.025)?
+
+    StreamingVisionEngine {
+        cfg,
+        quant_mode,
+        quant_stats: stats,
+        patch_proj,
+        patch_refine,
+        stream_embed,
+        merge_proj,
+        blocks,
+        final_norm_gamma,
+        out_proj,
+        salience_head,
+        rope_cos,
+        rope_sin,
+        head_dim,
+        preprocessor,
+        global_cache,
+        fovea_cache,
+    }
+}
+
+/// Deterministic standalone constructor for tests and benchmarks without disk checkpoints.
+pub fn StreamingVisionEngine.new_deterministic(
+    move cfg: VisionEncoderConfig,
+    quant_mode: consider_blood.quant.QuantMode,
+) -> StreamingVisionEngine fails { consider_blood.error.CoreError } {
+    cfg.validate()?
+    let d = cfg.embed_dim
+    let head_dim = d / cfg.num_heads
+    let p_dim = cfg.patch_raw_dim()
+    let stats = consider_blood.quant.QuantStats.empty()
+    let rng: u64 = 0x9E3779B97F4A7C15u64
+
+    let patch_proj = init_vis_linear(p_dim, d, true, quant_mode, mut stats, mut rng)
+    let patch_refine = init_vis_linear(d, d, true, quant_mode, mut stats, mut rng)
+    let stream_embed = Vec.filled<f64>(2 * d, 0.0)
+    let merge_proj = init_vis_linear(4 * d, d, true, quant_mode, mut stats, mut rng)
+
+    let blocks = Vec.with_capacity<InferVisionBlock>(cfg.num_layers)
+    for _ in 0..cfg.num_layers {
+        blocks.push(InferVisionBlock {
+            norm1_gamma: Vec.filled<f64>(d, 1.0),
+            w_q: init_vis_linear(d, d, false, quant_mode, mut stats, mut rng),
+            w_k: init_vis_linear(d, d, false, quant_mode, mut stats, mut rng),
+            w_v: init_vis_linear(d, d, false, quant_mode, mut stats, mut rng),
+            w_o: init_vis_linear(d, d, false, quant_mode, mut stats, mut rng),
+            norm2_gamma: Vec.filled<f64>(d, 1.0),
+            ffn_gate: init_vis_linear(d, cfg.ffn_dim, false, quant_mode, mut stats, mut rng),
+            ffn_up: init_vis_linear(d, cfg.ffn_dim, false, quant_mode, mut stats, mut rng),
+            ffn_down: init_vis_linear(cfg.ffn_dim, d, false, quant_mode, mut stats, mut rng),
+        })
+    }
+
+    let final_norm_gamma = Vec.filled<f64>(d, 1.0)
+    let out_proj = init_vis_linear(d, cfg.out_dim, true, quant_mode, mut stats, mut rng)
+    let salience_head = init_vis_linear(cfg.out_dim, 1, true, quant_mode, mut stats, mut rng)
+
+    let (rope_cos, rope_sin) = build_2d_rope_tables(cfg.merged_grid_side(), head_dim)
+    let preprocessor = FoveatedDualStreamPreprocessor.new(FoveaConfig.default_with_size(cfg.stream_size))?
+    let n_p = cfg.num_patches_per_stream()
+    let global_cache = TemporalDeltaPatchCache.new(n_p, p_dim, d, 0.025)?
+    let fovea_cache = TemporalDeltaPatchCache.new(n_p, p_dim, d, 0.025)?
+
+    StreamingVisionEngine {
+        cfg,
+        quant_mode,
+        quant_stats: stats,
+        patch_proj,
+        patch_refine,
+        stream_embed,
+        merge_proj,
+        blocks,
+        final_norm_gamma,
+        out_proj,
+        salience_head,
+        rope_cos,
+        rope_sin,
+        head_dim,
+        preprocessor,
+        global_cache,
+        fovea_cache,
+    }
+}
+
+pub fn StreamingVisionEngine.config(e: StreamingVisionEngine) -> view VisionEncoderConfig { e.cfg }
+pub fn StreamingVisionEngine.quant_stats(e: StreamingVisionEngine) -> consider_blood.quant.QuantStats { e.quant_stats }
+
+pub fn StreamingVisionEngine.reset_temporal_state(mut e: StreamingVisionEngine) {
+    e.preprocessor.reset()
+    e.global_cache.reset()
+    e.fovea_cache.reset()
+}
+
+pub fn StreamingVisionEngine.encode_rgb_frame(
+    mut e: StreamingVisionEngine,
+    width: u64,
+    height: u64,
+    rgb: Vec<u8>,
+    explicit_focus: Option<(f64, f64)>,
+) -> VisionTickOutput fails { consider_blood.error.CoreError } {
+    let fov = e.preprocessor.process_rgb(width, height, rgb, explicit_focus)?
+    let g_p = extract_chw_patches(fov.global_chw, e.cfg.stream_size, e.cfg.patch_size)?
+    let f_p = extract_chw_patches(fov.fovea_chw, e.cfg.stream_size, e.cfg.patch_size)?
+    let (pooled, sal, hit) = e.encode_patch_streams(g_p, f_p, true)?
+    VisionTickOutput {
+        pooled_embed: pooled,
+        salience_prob: sal,
+        motion_delta: fov.motion_delta,
+        cache_hit_rate: hit,
+        fovea_x: fov.fovea_x,
+        fovea_y: fov.fovea_y,
+        fovea_w: fov.fovea_w,
+        fovea_h: fov.fovea_h,
+        fovea_cx: fov.fovea_cx,
+        fovea_cy: fov.fovea_cy,
+    }
+}
+
+pub fn StreamingVisionEngine.encode_rgba_frame(
+    mut e: StreamingVisionEngine,
+    width: u64,
+    height: u64,
+    rgba: Vec<u8>,
+    explicit_focus: Option<(f64, f64)>,
+) -> VisionTickOutput fails { consider_blood.error.CoreError } {
+    let fov = e.preprocessor.process_rgba(width, height, rgba, false, explicit_focus)?
+    let g_p = extract_chw_patches(fov.global_chw, e.cfg.stream_size, e.cfg.patch_size)?
+    let f_p = extract_chw_patches(fov.fovea_chw, e.cfg.stream_size, e.cfg.patch_size)?
+    let (pooled, sal, hit) = e.encode_patch_streams(g_p, f_p, true)?
+    VisionTickOutput {
+        pooled_embed: pooled,
+        salience_prob: sal,
+        motion_delta: fov.motion_delta,
+        cache_hit_rate: hit,
+        fovea_x: fov.fovea_x,
+        fovea_y: fov.fovea_y,
+        fovea_w: fov.fovea_w,
+        fovea_h: fov.fovea_h,
+        fovea_cx: fov.fovea_cx,
+        fovea_cy: fov.fovea_cy,
+    }
+}
+
+pub fn StreamingVisionEngine.encode_patches_exact(
+    mut e: StreamingVisionEngine,
+    global_patches: Vec<f64>,
+    fovea_patches: Vec<f64>,
+) -> (Vec<f64>, f64) fails { consider_blood.error.CoreError } {
+    let (pooled, sal, _) = e.encode_patch_streams(global_patches, fovea_patches, false)?
+    (pooled, sal)
+}
+
+priv fn StreamingVisionEngine.encode_patch_streams(
+    mut e: StreamingVisionEngine,
+    global_patches: Vec<f64>,
+    fovea_patches: Vec<f64>,
+    use_cache: bool,
+) -> (Vec<f64>, f64, f64) fails { consider_blood.error.CoreError } {
+    let d = e.cfg.embed_dim
+    let g = e.cfg.grid_side()
+    let mg = g / 2
+    let m_tok = mg * mg
+    let n_p = g * g
+    let p_dim = e.cfg.patch_raw_dim()
+
+    let (g_emb, f_emb, hit_rate) = if use_cache {
+        let (ge, gs) = e.global_cache.encode_with_stem(global_patches, e.patch_proj, e.patch_refine)?
+        let (fe, fs) = e.fovea_cache.encode_with_stem(fovea_patches, e.patch_proj, e.patch_refine)?
+        let total = gs.total_patches + fs.total_patches
+        let hr = if total == 0 { 0.0 } else { (gs.reused_patches + fs.reused_patches).to_f64() / total.to_f64() }
+        (ge, fe, hr)
+    } else {
+        let ge = Vec.filled<f64>(n_p * d, 0.0)
+        let fe = Vec.filled<f64>(n_p * d, 0.0)
+        let raw_buf = Vec.filled<f64>(p_dim, 0.0)
+        let out_buf = Vec.filled<f64>(d, 0.0)
+        for p in 0..n_p {
+            for j in 0..p_dim { raw_buf[j] = global_patches[p * p_dim + j] }
+            run_patch_stem(e.patch_proj, e.patch_refine, raw_buf, mut out_buf)
+            for j in 0..d { ge[p * d + j] = out_buf[j] }
+
+            for j in 0..p_dim { raw_buf[j] = fovea_patches[p * p_dim + j] }
+            run_patch_stem(e.patch_proj, e.patch_refine, raw_buf, mut out_buf)
+            for j in 0..d { fe[p * d + j] = out_buf[j] }
+        }
+        (ge, fe, 0.0f64)
+    }
+
+    let g_merged = pixel_unshuffle_merge(g_emb, g, d, e.merge_proj)
+    let f_merged = pixel_unshuffle_merge(f_emb, g, d, e.merge_proj)
+    let x = Vec.with_capacity<f64>(2 * m_tok * d)
+    for t in 0..m_tok {
+        for j in 0..d { x.push(g_merged[t * d + j] + e.stream_embed[j]) }
+    }
+    for t in 0..m_tok {
+        for j in 0..d { x.push(f_merged[t * d + j] + e.stream_embed[d + j]) }
+    }
+
+    let n_tok = 2 * m_tok
+    for l in 0..e.blocks.len() {
+        x = run_vision_block(e.blocks[l], x, n_tok, d, e.cfg.num_heads, e.head_dim, e.rope_cos, e.rope_sin)
+    }
+
+    let out_dim = e.cfg.out_dim
+    let pooled = Vec.filled<f64>(out_dim, 0.0)
+    let tok_buf = Vec.filled<f64>(d, 0.0)
+    let norm_buf = Vec.filled<f64>(d, 0.0)
+    let proj_buf = Vec.filled<f64>(out_dim, 0.0)
+    let inv_n = 1.0 / n_tok.to_f64()
+
+    for t in 0..n_tok {
+        for j in 0..d { tok_buf[j] = x[t * d + j] }
+        rms_norm_vec(tok_buf, e.final_norm_gamma, mut norm_buf)
+        e.out_proj.forward_into(norm_buf, mut proj_buf)
+        for j in 0..out_dim {
+            pooled[j] += proj_buf[j] * inv_n
+        }
+    }
+
+    let sal_raw = e.salience_head.forward(pooled)
+    let sal_prob = consider_blood.math.sigmoid(sal_raw[0])
+    (pooled, sal_prob, hit_rate)
+}
+
+priv fn pixel_unshuffle_merge(
+    patches: Vec<f64>,
+    g: u64,
+    d: u64,
+    merge_proj: consider_blood.quant.LinearLayer,
+) -> Vec<f64> {
+    let mg = g / 2
+    let out = Vec.filled<f64>(mg * mg * d, 0.0)
+    let cat = Vec.filled<f64>(4 * d, 0.0)
+    let dst = Vec.filled<f64>(d, 0.0)
+    for my in 0..mg {
+        for mx in 0..mg {
+            let p00 = (2 * my) * g + (2 * mx)
+            let p01 = (2 * my) * g + (2 * mx + 1)
+            let p10 = (2 * my + 1) * g + (2 * mx)
+            let p11 = (2 * my + 1) * g + (2 * mx + 1)
+            for j in 0..d {
+                cat[j] = patches[p00 * d + j]
+                cat[d + j] = patches[p01 * d + j]
+                cat[2 * d + j] = patches[p10 * d + j]
+                cat[3 * d + j] = patches[p11 * d + j]
+            }
+            merge_proj.forward_into(cat, mut dst)
+            let off = (my * mg + mx) * d
+            for j in 0..d {
+                out[off + j] = silu(dst[j])
+            }
+        }
+    }
+    out
+}
+
+priv fn run_vision_block(
+    blk: InferVisionBlock,
+    x: Vec<f64>,
+    n_tok: u64,
+    d: u64,
+    num_heads: u64,
+    hd: u64,
+    rope_cos: Vec<f64>,
+    rope_sin: Vec<f64>,
+) -> Vec<f64> {
+    let half = hd / 2
+    let q_all = Vec.filled<f64>(n_tok * d, 0.0)
+    let k_all = Vec.filled<f64>(n_tok * d, 0.0)
+    let v_all = Vec.filled<f64>(n_tok * d, 0.0)
+    let tok = Vec.filled<f64>(d, 0.0)
+    let h_norm = Vec.filled<f64>(d, 0.0)
+    let q_t = Vec.filled<f64>(d, 0.0)
+    let k_t = Vec.filled<f64>(d, 0.0)
+    let v_t = Vec.filled<f64>(d, 0.0)
+
+    for t in 0..n_tok {
+        for j in 0..d { tok[j] = x[t * d + j] }
+        rms_norm_vec(tok, blk.norm1_gamma, mut h_norm)
+        blk.w_q.forward_into(h_norm, mut q_t)
+        blk.w_k.forward_into(h_norm, mut k_t)
+        blk.w_v.forward_into(h_norm, mut v_t)
+
+        let r_base = t * half
+        for h in 0..num_heads {
+            let base = h * hd
+            for i in 0..half {
+                let c = rope_cos[r_base + i]
+                let s = rope_sin[r_base + i]
+                let qe = q_t[base + i]
+                let qo = q_t[base + half + i]
+                q_t[base + i] = qe * c - qo * s
+                q_t[base + half + i] = qe * s + qo * c
+
+                let ke = k_t[base + i]
+                let ko = k_t[base + half + i]
+                k_t[base + i] = ke * c - ko * s
+                k_t[base + half + i] = ke * s + ko * c
+            }
+        }
+        for j in 0..d {
+            q_all[t * d + j] = q_t[j]
+            k_all[t * d + j] = k_t[j]
+            v_all[t * d + j] = v_t[j]
+        }
+    }
+
+    let scale = 1.0 / std.f64.sqrt(hd.to_f64())
+    let x_out = Vec.filled<f64>(n_tok * d, 0.0)
+    let ctx_t = Vec.filled<f64>(d, 0.0)
+    let o_buf = Vec.filled<f64>(d, 0.0)
+    let x_mid = Vec.filled<f64>(d, 0.0)
+    let f_in = Vec.filled<f64>(d, 0.0)
+    let scores = Vec.filled<f64>(n_tok, 0.0)
+
+    for t in 0..n_tok {
+        for j in 0..d { ctx_t[j] = 0.0 }
+        for h in 0..num_heads {
+            let q_base = t * d + h * hd
+            let max_s = -1e30
+            for sp in 0..n_tok {
+                let k_base = sp * d + h * hd
+                let dot = 0.0
+                for j in 0..hd { dot += q_all[q_base + j] * k_all[k_base + j] }
+                let sc = dot * scale
+                scores[sp] = sc
+                if sc > max_s { max_s = sc }
+            }
+            let sum_exp = 0.0
+            for sp in 0..n_tok {
+                let e = std.f64.exp(scores[sp] - max_s)
+                scores[sp] = e
+                sum_exp += e
+            }
+            let inv = 1.0 / (if sum_exp > 1e-12 { sum_exp } else { 1e-12 })
+            let dst_base = h * hd
+            for sp in 0..n_tok {
+                let w = scores[sp] * inv
+                let v_base = sp * d + h * hd
+                for j in 0..hd {
+                    ctx_t[dst_base + j] += w * v_all[v_base + j]
+                }
+            }
+        }
+        blk.w_o.forward_into(ctx_t, mut o_buf)
+        for j in 0..d { x_mid[j] = x[t * d + j] + o_buf[j] }
+
+        rms_norm_vec(x_mid, blk.norm2_gamma, mut f_in)
+        let gate = blk.ffn_gate.forward(f_in)
+        let up = blk.ffn_up.forward(f_in)
+        for i in 0..gate.len() {
+            gate[i] = silu(gate[i]) * up[i]
+        }
+        let down = blk.ffn_down.forward(gate)
+        for j in 0..d {
+            x_out[t * d + j] = x_mid[j] + down[j]
+        }
+    }
+    x_out
+}
+
+priv fn run_patch_stem(
+    patch_proj: consider_blood.quant.LinearLayer,
+    patch_refine: consider_blood.quant.LinearLayer,
+    raw: Vec<f64>,
+    mut dst: Vec<f64>,
+) {
+    patch_proj.forward_into(raw, mut dst)
+    for i in 0..dst.len() { dst[i] = silu(dst[i]) }
+    let refined = patch_refine.forward(dst)
+    for i in 0..dst.len() { dst[i] += silu(refined[i]) }
+}
+
+priv fn silu(x: f64) -> f64 {
+    x * consider_blood.math.sigmoid(x)
+}
+
+priv fn rms_norm_vec(x: Vec<f64>, gamma: Vec<f64>, mut out: Vec<f64>) {
+    let mean_sq = 0.0
+    for i in 0..x.len() { mean_sq += x[i] * x[i] }
+    let inv_rms = 1.0 / std.f64.sqrt(mean_sq / (if x.is_empty() { 1.0 } else { x.len().to_f64() }) + 1e-5)
+    for i in 0..x.len() {
+        out[i] = x[i] * inv_rms * gamma[i]
+    }
+}
+
+priv fn build_2d_rope_tables(mg: u64, head_dim: u64) -> (Vec<f64>, Vec<f64>) {
+    let m_per = if mg * mg == 0 { 1 } else { mg * mg }
+    let n_tok = 2 * m_per
+    let half = head_dim / 2
+    let quarter = head_dim / 4
+    let cos_vals = Vec.with_capacity<f64>(n_tok * half)
+    let sin_vals = Vec.with_capacity<f64>(n_tok * half)
+    let half_f = if half == 0 { 1.0 } else { half.to_f64() }
+
+    for idx in 0..n_tok {
+        let local = idx % m_per
+        let gy = (local / (if mg == 0 { 1 } else { mg })).to_f64()
+        let gx = (local % (if mg == 0 { 1 } else { mg })).to_f64()
+        for i in 0..quarter {
+            let freq = 1.0 / std.f64.pow(1000.0, (2 * i).to_f64() / half_f)
+            let th = gy * freq
+            cos_vals.push(std.f64.cos(th))
+            sin_vals.push(std.f64.sin(th))
+        }
+        for i in 0..(half - quarter) {
+            let freq = 1.0 / std.f64.pow(1000.0, (2 * i).to_f64() / half_f)
+            let th = gx * freq
+            cos_vals.push(std.f64.cos(th))
+            sin_vals.push(std.f64.sin(th))
+        }
+    }
+    (cos_vals, sin_vals)
+}
+
+priv fn parse_vision_config(cfg_json: str) -> VisionEncoderConfig fails { consider_blood.error.CoreError } {
+    let root = std.json.Value.parse(cfg_json) catch {
+        _ => fail .InvalidData { msg: "invalid vision_config.json" }
+    }
+    VisionEncoderConfig {
+        stream_size: req_u64(root, "stream_size")?,
+        patch_size: req_u64(root, "patch_size")?,
+        embed_dim: req_u64(root, "embed_dim")?,
+        num_layers: req_u64(root, "num_layers")?,
+        num_heads: req_u64(root, "num_heads")?,
+        ffn_dim: req_u64(root, "ffn_dim")?,
+        out_dim: req_u64(root, "out_dim")?,
+    }
+}
+
+priv fn req_u64(root: std.json.Value, key: str) -> u64 fails { consider_blood.error.CoreError } {
+    let .Some(v) = root.get_view(key) else {
+        fail .InvalidData { msg: "missing vision config field" }
+    }
+    let .Some(n) = v.as_u64() else {
+        fail .InvalidData { msg: "vision config field must be u64" }
+    }
+    n
+}
+
+priv fn load_vis_linear(
+    st: consider_blood.safetensors.SafeTensorsFile,
+    prefix: str,
+    mode: consider_blood.quant.QuantMode,
+    mut stats: consider_blood.quant.QuantStats,
+) -> consider_blood.quant.LinearLayer fails { consider_blood.error.CoreError } {
+    let w_name = "${prefix}.weight"
+    let w_t = st.get_tensor(w_name)?
+    if w_t.shape.len() != 2 {
+        fail .InvalidData { msg: "expected 2D vision linear weight" }
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_burn_linear(w_t.data, w_t.shape[0], w_t.shape[1], mode)?
+    stats.fp32_bytes += weight.fp32_bytes()
+    stats.active_bytes += weight.active_bytes()
+    stats.num_matrices += 1
+    let b_name = "${prefix}.bias"
+    let bias: Option<Vec<f64>> = if st.has_tensor(b_name) {
+        .Some(st.get_tensor(b_name)?.data)
+    } else {
+        .None
+    }
+    consider_blood.quant.LinearLayer { weight, bias }
+}
+
+@overflow(wrap)
+priv fn init_vis_linear(
+    in_d: u64,
+    out_d: u64,
+    with_bias: bool,
+    mode: consider_blood.quant.QuantMode,
+    mut stats: consider_blood.quant.QuantStats,
+    mut rng: u64,
+) -> consider_blood.quant.LinearLayer {
+    let scale = 1.0 / std.f64.sqrt(if in_d == 0 { 1.0 } else { in_d.to_f64() })
+    let row_major = Vec.with_capacity<f64>(out_d * in_d)
+    for _ in 0..(out_d * in_d) {
+        rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+        let u = ((rng >> 40) & 0xFFFFFFu64).to_f64() / 16777216.0
+        row_major.push((u * 2.0 - 1.0) * scale)
+    }
+    let weight = consider_blood.quant.WeightMatrix.from_row_major(move row_major, out_d, in_d, mode)
+    stats.fp32_bytes += weight.fp32_bytes()
+    stats.active_bytes += weight.active_bytes()
+    stats.num_matrices += 1
+    let bias: Option<Vec<f64>> = if with_bias { .Some(Vec.filled<f64>(out_d, 0.0)) } else { .None }
+    consider_blood.quant.LinearLayer { weight, bias }
+}

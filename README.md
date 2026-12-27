@@ -9,7 +9,7 @@ Built natively for Blood `0.0.25`, leveraging Blood's compile-time ownership, **
 - **Four-Channel Hybrid Memory, Linear `std.ReadMap` & Consolidation:** $O(1)$ LSH static base (`engram.blood`) with zero-copy `BLAKE3`-verified `std.ReadMap` DRAM offload (`mmap_engram.blood`), `std.simd.f64x4` vectorized episodic scans (`simd_ops.blood`), uncertainty-aware `k-WTA` episodic slots & HeLa-Mem neighbor-enriched consolidation (`episodic.blood`), Hope CMS + MIRAS-YAAD Huber-delta + RWKV-7 intuition matrices (`cms_matrix.blood`), clamp-free $[0, 1]$ zero-diagonal sparse CSR Hebbian graph (`hebbian.blood`), and head-wise symmetric familiarity tracking (`familiarity.blood`).
 - **Kahan-Parlett Orthogonal Circuit Breaker, Agglutinative Turn-Taking & Bounded `Channel` Runtime:** Two-pass modified Gram-Schmidt with relative collinearity guard (`circuit_breaker.blood`), Turkish/English agglutinative syntactic completion & backchannel estimation (`syntax.blood`), $w_1 > w_4$ politeness/emergency gate (`duplex.blood`), bounded `std.sync.Channel<SensoryFrame>` full-duplex runtime (`runtime.blood`), and zero-`exp` linear-scaling + damped-Newton Sinkhorn-Knopp mHC working memory (`math.blood`, `arbitrator.blood`).
 - **Service-Injected Tamper-Evident Persistence (`persistence.blood`):** `BLAKE3`-signed online memory snapshots using Blood's `needs { std.sys.Fs }` service (testable in-memory under `provide { std.sys.MemFs }`), deliberately excluding `ConstitutionalCore`.
-- **Native Multilingual Omni-LLM 80 ms Inference Stack (100% Cross-Language Parity with Rust & PyTorch):** Pure-Blood `SafeTensors` binary parser/serializer (`safetensors.blood`), 7-script lossless UTF-8 `MorphBPE` tokenizer (`tokenizer.blood`), per-output-channel symmetric `INT8` (`3.73×` compression) linear engine (`quant.blood`), 80 ms / 12.5 Hz `RFSQ` streaming audio codec (`codec_infer.blood`), stateful sliding-window KV-cache + Sinkhorn mHC `OmniLmEngine` (`lm_infer.blood`), and `FullDuplexVoiceSession` with Per-Modality Constitutional Guard (`voice_session.blood`). Loads Rust- or PyTorch-trained bundles directly with `BLAKE3` verification and matches Rust tick-for-tick on 40/40 RFSQ codes and 10/10 duplex decisions.
+- **Native 3-Modality Multilingual Omni-LLM 80 ms Inference & Agent Stack (100% Cross-Language Parity with Rust & PyTorch):** Pure-Blood `SafeTensors` binary parser/serializer (`safetensors.blood`), 7-script lossless UTF-8 `MorphBPE` tokenizer (`tokenizer.blood`), per-output-channel symmetric `INT8` (`3.73×` compression) linear engine (`quant.blood`), 80 ms / 12.5 Hz `RFSQ` streaming audio codec (`codec_infer.blood`), true **`1:1` Fovea + Area-Box anti-aliased Global + STC-Cacher `TemporalDeltaPatchCache` + 2D-RoPE `StreamingVisionEngine`** (`vision_infer.blood`, supporting `tiny`/`nano`/`hd 256×256`/`uhd 384×384`), *StreamingVLM* Attention-Sink KV-cache + 3-modality `OmniLmEngine` (`lm_infer.blood`), linear `ApprovedAction` `BLAKE3(payload || nonce)` agent action loop (`agent_actions.blood`), and `FullDuplexVoiceSession` with Per-Modality Constitutional Guard, cross-session `BLAKE3` online memory persistence, and offline sleep consolidation (`voice_session.blood`). Loads Rust- or PyTorch-trained bundles (`vision/` + `codec/` + `lm/` + `tokenizer.json`) directly with `BLAKE3` verification and matches Rust tick-for-tick on 40/40 RFSQ codes and 10/10 duplex decisions.
 
 ---
 
@@ -22,7 +22,7 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`):
 blood check
 blood lint
 
-# Run the complete 32/32 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel/TrainablePhi/Demo + Phase 6–8A MorphBPE/SafeTensors/RFSQ/INT8/KV-Cache/VoiceSession + heavy stress)
+# Run the complete 37/37 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel/TrainablePhi/Demo + Phase 6–10 MorphBPE/SafeTensors/RFSQ/INT8/1:1 Fovea/STC-Cacher/Attention-Sink KV-Cache/3-Modality LM/Linear BLAKE3 Agent Actions/Sleep Persistence + heavy stress)
 blood test --all-reaching
 
 # Run the live 3-act 80 ms full-duplex CLI telemetry demo
@@ -68,14 +68,17 @@ consider-blood/
 ├── tokenizer.blood         # 7-script lossless UTF-8 MorphBPE tokenizer (`morphbpe-v1` JSON + BLAKE3)
 ├── quant.blood             # Per-channel symmetric INT8 (~3.73x) & FP32 row-major linear operators
 ├── codec_infer.blood       # 80 ms (12.5 Hz) 1D-Conv + 8-stage RFSQ streaming audio codec engine
-├── lm_infer.blood          # Stateful sliding-window KV-cache + Sinkhorn mHC OmniLmEngine
-├── voice_session.blood     # Unified 80 ms FullDuplexVoiceSession + Per-Modality Constitutional Guard
-├── demo.blood              # Runnable live 3-act demo (`blood run`) & cross-language bundle chat (`blood run -- DIR --int8`)
+├── vision_infer.blood      # True 1:1 Fovea + Area-Box Global + STC-Cacher DeltaCache + 2D-RoPE VisionEngine
+├── lm_infer.blood          # StreamingVLM Attention-Sink KV-cache + 3-modality Sinkhorn mHC OmniLmEngine
+├── agent_actions.blood     # Linear ApprovedAction BLAKE3(payload || nonce) agent action loop & TR/EN intent parser
+├── voice_session.blood     # Unified 80 ms 3-modality FullDuplexVoiceSession, memory persistence & sleep consolidation
+├── demo.blood              # Runnable live 3-act demo (`blood run`) & cross-language 3-modality bundle chat (`blood run -- DIR --int8`)
 ├── invariants_tests.blood  # 5 mathematical invariants + std.Tape property tests
 ├── scenarios_tests.blood   # 4 behavioral scenarios + cancellation + snapshot tests
 ├── phase2_tests.blood      # SIMD, syntax, linear ReadMap mmap & Channel runtime tests
 ├── phase4_tests.blood      # Multimodal perception, EchoTracker & TrainableRuleOperator SGD tests
 ├── phase8a_tests.blood     # MorphBPE, SafeTensors, RFSQ codec, INT8/KV-cache & FullDuplexVoiceSession tests
+├── phase9_10_tests.blood   # 1:1 Fovea, Area-Box, STC-Cacher, Attention-Sink, 3-modality LM, linear BLAKE3 actions & sleep tests
 └── stress_tests.blood      # Light & heavy adversarial numerical/interlock stress suite
 ```
 
@@ -89,4 +92,5 @@ consider-blood/
 - [x] **Native Multimodal Encoders, Echo Suppression & Trainable $\Phi_\theta$:** `TextHashEncoder`, `AudioFrameEncoder` + `EchoTracker`, `VisionFrameEncoder` (`perception.blood`), and analytical SGD `TrainableRuleOperator` with `BLAKE3` checkpoints (`trainable_phi.blood`).
 - [x] **Runnable 80 ms Live Telemetry CLI (`demo.blood`):** Single-command `blood run` 3-act full-duplex showcase.
 - [x] **Native Multilingual Omni-LLM 80 ms KV-Cache + INT8 Inference Engine (`safetensors.blood`, `tokenizer.blood`, `quant.blood`, `codec_infer.blood`, `lm_infer.blood`, `voice_session.blood`):** Zero-dependency SafeTensors + `BLAKE3` bundle loader, 7-script lossless `MorphBPE`, 80 ms `RFSQ` streaming codec, `3.73×` per-channel `INT8` KV-cache `OmniLmEngine`, and `FullDuplexVoiceSession` with Per-Modality Constitutional Guard verified to 100% tick-for-tick parity against Rust `cognitive-infer`.
+- [x] **Phases 9 / 9B / 10 — 3-Modality `1:1` Fovea Vision, Attention-Sink KV-Cache, Linear `BLAKE3` Agent Actions & Sleep Persistence (`vision_infer.blood`, `agent_actions.blood`, `lm_infer.blood`, `voice_session.blood`, `phase9_10_tests.blood`):** Exact `1:1` pixel-exact Fovea (`INF dB`) + Area-Box anti-aliased Global (`100%` 1 px UI line survival) + STC-Cacher `TemporalDeltaPatchCache` + 2D-RoPE `StreamingVisionEngine` (`vision.safetensors` + `BLAKE3`), *StreamingVLM* Attention-Sink KV-cache (`sink_tokens = 4`), 3-modality `step_tick_with_vision`, compile-time linear `ApprovedAction` agent action loop (`See -> Think -> BLAKE3 Consent -> Act`), cross-session `BLAKE3` online memory persistence + offline sleep consolidation, verified with 37/37 tests, 0 lint findings, and live Rust ↔ Blood 3-modality bundle parity.
 - [ ] **GPU Compute Shaders (`pkg/gpu`):** Offload large-scale episodic scans, Sinkhorn-Knopp, and CMS updates to GPU compute shaders once Blood's `pkg/gpu` matures.
