@@ -1,0 +1,148 @@
+namespace consider_blood.engram
+
+/// Frozen `O(1)` static base store `B_static` (Engram / UltraMem style).
+pub struct StaticEngramStore {
+    priv dim: u64
+    priv num_tables: u64
+    priv bits_per_table: u64
+    priv hyperplanes: Vec<consider_blood.math.DenseMatrix>
+    priv tables: Vec<Vec<Vec<f64>>>
+    priv gate_weights: Vec<f64>
+}
+
+pub struct StaticEngramBuilder {
+    priv dim: u64
+    priv num_tables: u64
+    priv bits_per_table: u64
+    priv hyperplanes: Vec<consider_blood.math.DenseMatrix>
+    priv tables: Vec<Vec<Vec<f64>>>
+    priv bucket_counts: Vec<Vec<u64>>
+    priv gate_weights: Vec<f64>
+}
+
+pub fn StaticEngramBuilder.new(dim: u64, num_tables: u64, bits_per_table: u64, seed: u64) -> StaticEngramBuilder fails { consider_blood.error.CoreError } {
+    if dim == 0 || num_tables == 0 || bits_per_table == 0 || bits_per_table > 16 {
+        fail .InvalidConfig { msg: "invalid StaticEngramBuilder dimensions" }
+    }
+    let table_size = 1u64 << bits_per_table
+    let hyperplanes = Vec.with_capacity<consider_blood.math.DenseMatrix>(num_tables)
+    let state = seed ^ 0x9E3779B97F4A7C15u64
+
+    for _ in 0..num_tables {
+        let data = Vec.with_capacity<f64>(bits_per_table * dim)
+        for _ in 0..(bits_per_table * dim) {
+            state = splitmix64(state)
+            let u = (state >> 11u64).to_f64() / (1u64 << 53u64).to_f64()
+            data.push(u * 2.0 - 1.0)
+        }
+        hyperplanes.push(consider_blood.math.DenseMatrix.from_row_major(bits_per_table, dim, move data)?)
+    }
+
+    let tables = Vec.with_capacity<Vec<Vec<f64>>>(num_tables)
+    let bucket_counts = Vec.with_capacity<Vec<u64>>(num_tables)
+    for _ in 0..num_tables {
+        let tbl = Vec.with_capacity<Vec<f64>>(table_size)
+        for _ in 0..table_size {
+            tbl.push(Vec.filled<f64>(dim, 0.0))
+        }
+        tables.push(tbl)
+        bucket_counts.push(Vec.filled<u64>(table_size, 0))
+    }
+
+    StaticEngramBuilder {
+        dim,
+        num_tables,
+        bits_per_table,
+        hyperplanes,
+        tables,
+        bucket_counts,
+        gate_weights: Vec.filled<f64>(dim, 0.0),
+    }
+}
+
+pub fn StaticEngramBuilder.insert_fact(mut b: StaticEngramBuilder, key: Vec<f64>, value: Vec<f64>) fails { consider_blood.error.CoreError } {
+    if key.len() != b.dim || value.len() != b.dim {
+        fail .DimensionMismatch { expected: b.dim, actual: key.len() }
+    }
+    let q_hat = consider_blood.math.normalize_unit(key)
+    for t in 0..b.num_tables {
+        let idx = hash_lsh(b.hyperplanes[t], q_hat, b.bits_per_table, t)
+        let count = b.bucket_counts[t][idx]
+        if count == 0 {
+            for j in 0..b.dim {
+                b.tables[t][idx][j] = value[j]
+            }
+        } else {
+            let cf = count.to_f64()
+            for j in 0..b.dim {
+                b.tables[t][idx][j] = (b.tables[t][idx][j] * cf + value[j]) / (cf + 1.0)
+            }
+        }
+        b.bucket_counts[t][idx] = count + 1
+    }
+}
+
+pub fn StaticEngramBuilder.build(move b: StaticEngramBuilder) -> StaticEngramStore {
+    StaticEngramStore {
+        dim: b.dim,
+        num_tables: b.num_tables,
+        bits_per_table: b.bits_per_table,
+        hyperplanes: b.hyperplanes,
+        tables: b.tables,
+        gate_weights: b.gate_weights,
+    }
+}
+
+pub fn StaticEngramStore.dim(s: StaticEngramStore) -> u64 { s.dim }
+pub fn StaticEngramStore.num_tables(s: StaticEngramStore) -> u64 { s.num_tables }
+
+/// Performs `O(1)` lookup `r_0 = sigmoid(w_0^T q_hat) * (1/B) * sum_b B_static[idx_b(q_hat)]`.
+pub fn StaticEngramStore.lookup(s: StaticEngramStore, q_hat: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if q_hat.len() != s.dim {
+        fail .DimensionMismatch { expected: s.dim, actual: q_hat.len() }
+    }
+    let gate = consider_blood.math.sigmoid(consider_blood.math.dot(s.gate_weights, q_hat))
+    let inv_b = 1.0 / s.num_tables.to_f64()
+    let acc = Vec.filled<f64>(s.dim, 0.0)
+    for t in 0..s.num_tables {
+        let idx = hash_lsh(s.hyperplanes[t], q_hat, s.bits_per_table, t)
+        for j in 0..s.dim {
+            acc[j] += s.tables[t][idx][j]
+        }
+    }
+    let scale = gate * inv_b
+    for j in 0..s.dim {
+        acc[j] *= scale
+    }
+    acc
+}
+
+priv fn hash_lsh(hp: consider_blood.math.DenseMatrix, q_hat: Vec<f64>, bits: u64, table_idx: u64) -> u64 {
+    let bitmask: u64 = 0
+    for bit in 0..bits {
+        let acc = 0.0
+        let off = bit * hp.cols
+        for j in 0..hp.cols {
+            acc += hp.data[off + j] * q_hat[j]
+        }
+        if acc >= 0.0 {
+            bitmask |= (1u64 << bit)
+        }
+    }
+    let mask = (1u64 << bits) - 1u64
+    let salt = (wrap_mul_u64(table_idx, 0x9E3779B9u64) >> 16u64) & mask
+    (bitmask ^ salt) & mask
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn splitmix64(x_in: u64) -> u64 {
+    let x = x_in + 0x9E3779B97F4A7C15u64
+    let z = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}

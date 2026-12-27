@@ -1,0 +1,304 @@
+namespace consider_blood.episodic
+
+pub struct EpisodicConfig {
+    pub capacity: u64 = 64
+    pub top_k: u64 = 4
+    pub t_0: f64 = 0.08
+    pub t_min: f64 = 0.05
+    pub t_max: f64 = 0.5
+    pub gamma_m: f64 = 0.995
+    pub kappa: f64 = 0.1
+    pub eta_u: f64 = 0.15
+    pub delta_deg: f64 = 0.25
+    pub delta_idle: u64 = 50
+    pub neighbor_blend_zeta: f64 = 0.3
+}
+
+pub fn EpisodicConfig.default_config() -> EpisodicConfig {
+    EpisodicConfig {}
+}
+
+pub struct EpisodicReadOutput {
+    pub r_1: Vec<f64>
+    pub a_all: Vec<f64>
+    pub a_ana: Vec<f64>
+    pub a_ep: Vec<f64>
+    pub entropy_norm: f64
+    pub temperature: f64
+    pub max_similarity: f64
+}
+
+pub struct VictimSlot {
+    pub index: u64
+    pub was_occupied: bool
+    pub old_key: Vec<f64>
+    pub old_value: Vec<f64>
+    pub old_durability: f64
+}
+
+/// Online episodic slot table `E_t = (K_t, V_t, u_t, m_t, tau_last_t)`.
+pub struct EpisodicMemory {
+    priv dim: u64
+    priv config: EpisodicConfig
+    priv keys: Vec<Vec<f64>>
+    priv values: Vec<Vec<f64>>
+    priv utilities: Vec<f64>
+    priv durabilities: Vec<f64>
+    priv last_access: Vec<u64>
+    priv occupied: Vec<bool>
+}
+
+pub fn EpisodicMemory.new(dim: u64, move config: EpisodicConfig) -> EpisodicMemory fails { consider_blood.error.CoreError } {
+    if dim == 0 || config.capacity == 0 || config.top_k == 0 {
+        fail .InvalidConfig { msg: "EpisodicMemory dim, capacity, and top_k must be > 0" }
+    }
+    if config.t_0 <= 0.0 || config.t_min <= 0.0 || config.t_max < config.t_min {
+        fail .InvalidConfig { msg: "invalid episodic temperature bounds" }
+    }
+    let cap = config.capacity
+    let keys = Vec.with_capacity<Vec<f64>>(cap)
+    let values = Vec.with_capacity<Vec<f64>>(cap)
+    for _ in 0..cap {
+        keys.push(Vec.filled<f64>(dim, 0.0))
+        values.push(Vec.filled<f64>(dim, 0.0))
+    }
+    EpisodicMemory {
+        dim,
+        config,
+        keys,
+        values,
+        utilities: Vec.filled<f64>(cap, 0.0),
+        durabilities: Vec.filled<f64>(cap, 0.0),
+        last_access: Vec.filled<u64>(cap, 0),
+        occupied: Vec.filled<bool>(cap, false),
+    }
+}
+
+pub fn EpisodicMemory.dim(e: EpisodicMemory) -> u64 { e.dim }
+pub fn EpisodicMemory.capacity(e: EpisodicMemory) -> u64 { e.config.capacity }
+pub fn EpisodicMemory.config(e: EpisodicMemory) -> view EpisodicConfig from { e } { e.config }
+pub fn EpisodicMemory.key_at(e: EpisodicMemory, i: u64) -> Vec<f64> { consider_blood.math.clone_vec(e.keys[i]) }
+pub fn EpisodicMemory.value_at(e: EpisodicMemory, i: u64) -> Vec<f64> { consider_blood.math.clone_vec(e.values[i]) }
+pub fn EpisodicMemory.utility_at(e: EpisodicMemory, i: u64) -> f64 { e.utilities[i] }
+pub fn EpisodicMemory.durability_at(e: EpisodicMemory, i: u64) -> f64 { e.durabilities[i] }
+pub fn EpisodicMemory.last_access_at(e: EpisodicMemory, i: u64) -> u64 { e.last_access[i] }
+pub fn EpisodicMemory.is_occupied(e: EpisodicMemory, i: u64) -> bool { e.occupied[i] }
+
+pub fn EpisodicMemory.write_slot(
+    mut e: EpisodicMemory,
+    index: u64,
+    key: Vec<f64>,
+    value: Vec<f64>,
+    utility: f64,
+    durability: f64,
+    tick: u64
+) fails { consider_blood.error.CoreError } {
+    if index >= e.config.capacity {
+        fail .InvalidConfig { msg: "episodic slot index out of bounds" }
+    }
+    if key.len() != e.dim || value.len() != e.dim {
+        fail .DimensionMismatch { expected: e.dim, actual: key.len() }
+    }
+    e.keys[index] = consider_blood.math.normalize_unit(key)
+    e.values[index] = consider_blood.math.clone_vec(value)
+    e.utilities[index] = utility
+    e.durabilities[index] = durability
+    e.last_access[index] = tick
+    e.occupied[index] = true
+}
+
+pub fn EpisodicMemory.clear_slot(mut e: EpisodicMemory, index: u64) {
+    if index < e.config.capacity {
+        e.keys[index] = Vec.filled<f64>(e.dim, 0.0)
+        e.values[index] = Vec.filled<f64>(e.dim, 0.0)
+        e.utilities[index] = 0.0
+        e.durabilities[index] = 0.0
+        e.last_access[index] = 0
+        e.occupied[index] = false
+    }
+}
+
+/// Uncertainty-aware `k-WTA` read over `[ConstitutionalCore; EpisodicMemory]`.
+pub fn EpisodicMemory.read(
+    e: EpisodicMemory,
+    q_hat: Vec<f64>,
+    constitution: consider_blood.constitution.ConstitutionalCore
+) -> EpisodicReadOutput fails { consider_blood.error.CoreError } {
+    if q_hat.len() != e.dim {
+        fail .DimensionMismatch { expected: e.dim, actual: q_hat.len() }
+    }
+    let n_a = constitution.len()
+    let n_e = e.config.capacity
+    let total = n_a + n_e
+
+    let sims = Vec.with_capacity<f64>(total)
+    let max_sim = 0.0
+    for i in 0..n_a {
+        let s = consider_blood.math.dot(constitution.key_at(i), q_hat)
+        sims.push(s)
+        if s > max_sim { max_sim = s }
+    }
+    for i in 0..n_e {
+        let s = consider_blood.math.dot(e.keys[i], q_hat)
+        sims.push(s)
+        if s > max_sim { max_sim = s }
+    }
+
+    let logits_0 = Vec.with_capacity<f64>(total)
+    for i in 0..total {
+        logits_0.push(sims[i] / e.config.t_0)
+    }
+    let p_0 = consider_blood.math.softmax(logits_0)
+    let entropy_norm = consider_blood.math.normalized_entropy(p_0)
+
+    let temperature = e.config.t_min + (e.config.t_max - e.config.t_min) * entropy_norm
+    let logits_t = Vec.with_capacity<f64>(total)
+    for i in 0..total {
+        logits_t.push(sims[i] / temperature)
+    }
+    let a_all = consider_blood.math.top_k_softmax(logits_t, e.config.top_k)
+
+    let r_1 = Vec.filled<f64>(e.dim, 0.0)
+    for idx in 0..total {
+        let w = a_all[idx]
+        if w != 0.0 {
+            if idx < n_a {
+                let v = constitution.value_at(idx)
+                for j in 0..e.dim {
+                    r_1[j] += w * v[j]
+                }
+            } else {
+                let ep_idx = idx - n_a
+                for j in 0..e.dim {
+                    r_1[j] += w * e.values[ep_idx][j]
+                }
+            }
+        }
+    }
+
+    let a_ana = Vec.with_capacity<f64>(n_a)
+    for i in 0..n_a { a_ana.push(a_all[i]) }
+    let a_ep = Vec.with_capacity<f64>(n_e)
+    for i in 0..n_e { a_ep.push(a_all[n_a + i]) }
+
+    EpisodicReadOutput {
+        r_1,
+        a_all,
+        a_ana,
+        a_ep,
+        entropy_norm,
+        temperature,
+        max_similarity: max_sim,
+    }
+}
+
+/// HeLa-Mem triple-criterion victim selection.
+pub fn EpisodicMemory.select_victim(
+    e: EpisodicMemory,
+    hebbian: consider_blood.hebbian.CsrSparseGraph,
+    current_tick: u64
+) -> VictimSlot {
+    for i in 0..e.config.capacity {
+        if !e.occupied[i] {
+            return VictimSlot {
+                index: i,
+                was_occupied: false,
+                old_key: consider_blood.math.clone_vec(e.keys[i]),
+                old_value: consider_blood.math.clone_vec(e.values[i]),
+                old_durability: e.durabilities[i],
+            }
+        }
+    }
+
+    let found_triple = false
+    let best_idx: u64 = 0
+    let best_m = std.f64.INFINITY
+
+    for i in 0..e.config.capacity {
+        let deg = hebbian.degree(i)
+        let idle = if current_tick >= e.last_access[i] { current_tick - e.last_access[i] } else { 0 }
+        if deg < e.config.delta_deg && idle > e.config.delta_idle {
+            let m_i = e.durabilities[i]
+            if !found_triple || m_i < best_m {
+                found_triple = true
+                best_idx = i
+                best_m = m_i
+            }
+        }
+    }
+
+    if !found_triple {
+        best_idx = 0
+        best_m = e.durabilities[0]
+        for i in 1..e.config.capacity {
+            if e.durabilities[i] < best_m {
+                best_idx = i
+                best_m = e.durabilities[i]
+            }
+        }
+    }
+
+    VictimSlot {
+        index: best_idx,
+        was_occupied: e.occupied[best_idx],
+        old_key: consider_blood.math.clone_vec(e.keys[best_idx]),
+        old_value: consider_blood.math.clone_vec(e.values[best_idx]),
+        old_durability: e.durabilities[best_idx],
+    }
+}
+
+/// HeLa-Mem neighbor-enriched value `v_tilde_{j*}` prior to melting into slowest CMS matrix.
+pub fn EpisodicMemory.neighbor_enriched_value(
+    e: EpisodicMemory,
+    victim_idx: u64,
+    hebbian: consider_blood.hebbian.CsrSparseGraph
+) -> Vec<f64> {
+    let v_j = e.values[victim_idx]
+    let (rows, weights) = hebbian.normalized_column(victim_idx)
+    let l1 = 0.0
+    for i in 0..weights.len() {
+        l1 += std.f64.abs(weights[i])
+    }
+    if l1 <= consider_blood.math.EPS {
+        return consider_blood.math.clone_vec(v_j)
+    }
+    let denom = l1 + consider_blood.math.EPS
+    let mix = Vec.filled<f64>(e.dim, 0.0)
+    for i in 0..rows.len() {
+        let w = weights[i] / denom
+        let nv = e.values[rows[i]]
+        for j in 0..e.dim {
+            mix[j] += w * nv[j]
+        }
+    }
+    let zeta = e.config.neighbor_blend_zeta
+    let one_m = 1.0 - zeta
+    let out = Vec.with_capacity<f64>(e.dim)
+    for j in 0..e.dim {
+        out.push(one_m * v_j[j] + zeta * mix[j])
+    }
+    out
+}
+
+/// Online update of durability `m_i` and utility `u_i` (strictly episodic slots; never constitution).
+pub fn EpisodicMemory.update_durability_and_utility(
+    mut e: EpisodicMemory,
+    a_bar_ep: Vec<f64>,
+    reward: f64,
+    current_tick: u64
+) fails { consider_blood.error.CoreError } {
+    if a_bar_ep.len() != e.config.capacity {
+        fail .DimensionMismatch { expected: e.config.capacity, actual: a_bar_ep.len() }
+    }
+    for i in 0..e.config.capacity {
+        if e.occupied[i] {
+            let a_i = a_bar_ep[i]
+            let u_old = e.utilities[i]
+            e.durabilities[i] = e.config.gamma_m * e.durabilities[i] + a_i + e.config.kappa * std.f64.abs(u_old)
+            e.utilities[i] = u_old + e.config.eta_u * a_i * (reward - u_old)
+            if a_i > 0.0 {
+                e.last_access[i] = current_tick
+            }
+        }
+    }
+}

@@ -1,0 +1,192 @@
+namespace consider_blood.tests.invariants
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn rng_unit(mut state: u64) -> f64 {
+    state = lcg_next(state)
+    (state >> 11u64).to_f64() / (1u64 << 53u64).to_f64()
+}
+
+priv fn rng_range(mut state: u64, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * rng_unit(mut state)
+}
+
+test "invariant 1: mhc sinkhorn norm preservation deterministic" {
+    let sk = consider_blood.math.SinkhornKnopp.default_config()
+    let seed: u64 = 0x51A00001u64
+    let sizes: [u64; 4] = [2, 4, 6, 8]
+
+    for s_idx in 0..4 {
+        let m = sizes[s_idx]
+        for _ in 0..25 {
+            let data = Vec.with_capacity<f64>(m * m)
+            for _ in 0..(m * m) {
+                data.push(rng_range(mut seed, -12.0, 12.0))
+            }
+            let logits = consider_blood.math.DenseMatrix.from_row_major(m, m, move data)?
+            let h_res = sk.project(logits)?
+
+            for i in 0..h_res.data.len() {
+                assert h_res.data[i] >= 0.0
+                assert std.f64.is_finite(h_res.data[i])
+            }
+            let rsums = h_res.row_sums()
+            let csums = h_res.col_sums()
+            for r in 0..m {
+                assert std.f64.abs(rsums[r] - 1.0) <= 1e-5
+                assert std.f64.abs(csums[r] - 1.0) <= 1e-5
+            }
+            assert h_res.spectral_norm() <= 1.0 + 1e-9
+        }
+    }
+}
+
+test "invariant 1 prop: sinkhorn birkhoff polytope" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let data = Vec.with_capacity<f64>(16)
+    for _ in 0..16 {
+        let v = random.int_span(-1000, 1000).to_f64() / 100.0
+        data.push(v)
+    }
+    let logits = consider_blood.math.DenseMatrix.from_row_major(4, 4, move data)?
+    let h_res = consider_blood.math.SinkhornKnopp.default_config().project(logits)?
+    let rsums = h_res.row_sums()
+    let csums = h_res.col_sums()
+    for i in 0..4 {
+        assert std.f64.abs(rsums[i] - 1.0) <= 1e-5
+        assert std.f64.abs(csums[i] - 1.0) <= 1e-5
+    }
+    assert h_res.spectral_norm() <= 1.0 + 1e-9
+}
+
+test "invariant 2: hebbian closure 10000 steps without clamping" {
+    let num_nodes: u64 = 12
+    let seed: u64 = 0x4EBB1A02u64
+    let mus: [f64; 3] = [0.02, 0.0, 0.5]
+    let etas: [f64; 3] = [0.35, 1.0, 0.99]
+
+    for p in 0..3 {
+        let graph = consider_blood.hebbian.CsrSparseGraph.new(num_nodes, mus[p], etas[p], 0.0)?
+        for _ in 0..10000 {
+            let a_ep = Vec.filled<f64>(num_nodes, 0.0)
+            let k = 1 + (lcg_next(seed) % 4)
+            seed = lcg_next(seed)
+            for _ in 0..k {
+                seed = lcg_next(seed)
+                let idx = seed % num_nodes
+                let u = rng_unit(mut seed)
+                a_ep[idx] = if u < 0.15 { 1.0 } else { u }
+            }
+            graph.update_hebbian(a_ep)?
+            for i in 0..graph.nnz() {
+                let w = graph.value_at(i)
+                assert w >= 0.0 && w <= 1.0 && std.f64.is_finite(w)
+            }
+            for i in 0..num_nodes {
+                assert graph.get(i, i) == 0.0
+            }
+        }
+    }
+}
+
+test "invariant 3: familiarity closure in unit interval" {
+    let dim: u64 = 16
+    let num_heads: u64 = 4
+    let seed: u64 = 0xFA110003u64
+    let gammas: [f64; 4] = [0.0, 0.25, 0.6, 0.99]
+
+    for g_idx in 0..4 {
+        let tracker = consider_blood.familiarity.FamiliarityTracker.new(dim, num_heads, gammas[g_idx])?
+        for _ in 0..500 {
+            let raw = Vec.with_capacity<f64>(dim)
+            for _ in 0..dim { raw.push(rng_range(mut seed, -5.0, 5.0)) }
+            let x_hat = consider_blood.math.normalize_unit(raw)
+            let nu = tracker.observe(x_hat)?
+            assert nu >= -1e-9 && nu <= 1.0 + 1e-9 && std.f64.is_finite(nu)
+        }
+
+        let fixed = consider_blood.math.normalize_unit(Vec.filled<f64>(dim, 1.0))
+        let prev_nu = -1.0
+        for step in 0..100 {
+            let nu = tracker.observe(fixed)?
+            assert nu >= 0.0 && nu <= 1.0 + 1e-9
+            if step > 0 {
+                assert nu + 1e-9 >= prev_nu
+            }
+            prev_nu = nu
+        }
+    }
+}
+
+test "invariant 4: huber delta outlier resistance" {
+    let head_dim: u64 = 4
+    let delta_huber = 0.5
+    let mat = consider_blood.math.DenseMatrix.zeros(head_dim, head_dim)
+    let alpha = Vec.filled<f64>(head_dim, 1.0)
+    let beta = Vec.filled<f64>(head_dim, 1.0)
+    let ke = consider_blood.math.normalize_unit([1.0, 2.0, -1.0, 0.5])
+    let kw = consider_blood.math.normalize_unit([-0.5, 1.0, 0.25, 2.0])
+    let dir = consider_blood.math.normalize_unit([3.0, -4.0, 1.0, 2.0])
+    let outlier = Vec.with_capacity<f64>(head_dim)
+    for i in 0..head_dim { outlier.push(dir[i] * 10000.0) }
+
+    let metrics = consider_blood.cms.apply_head_huber_update(mut mat, alpha, beta, ke, kw, outlier, delta_huber)?
+    assert std.f64.abs(metrics.raw_error_norm - 10000.0) < 1.0
+    assert metrics.innovation_frobenius_norm <= delta_huber + 1e-9
+    assert metrics.total_frobenius_norm <= delta_huber + 1e-9
+}
+
+test "invariant 5: circuit breaker orthogonality deterministic" {
+    let dim: u64 = 12
+    let seed: u64 = 0xCB000005u64
+
+    for _ in 0..100 {
+        let v_stop = Vec.with_capacity<f64>(dim)
+        let v_veto = Vec.with_capacity<f64>(dim)
+        let r_raw = Vec.with_capacity<f64>(dim)
+        for _ in 0..dim {
+            v_stop.push(rng_range(mut seed, -2.0, 2.0))
+            v_veto.push(rng_range(mut seed, -2.0, 2.0))
+            r_raw.push(rng_range(mut seed, -2.0, 2.0))
+        }
+        let cb = consider_blood.circuit_breaker.CircuitBreaker.new(v_stop, 0.85)?
+        let v_hat = consider_blood.math.normalize_unit(v_veto)
+        if consider_blood.math.l2_norm(v_hat) > 0.5 {
+            let p = consider_blood.math.dot(v_hat, r_raw)
+            if p <= 0.1 {
+                let boost = 0.5 - p
+                for i in 0..dim { r_raw[i] += boost * v_hat[i] }
+            }
+            assert consider_blood.math.dot(v_hat, r_raw) > 0.0
+            let out = cb.apply_direct(r_raw, v_hat, 1.0)?
+            assert std.f64.abs(consider_blood.math.dot(out.v_veto_hat, out.v_stop_orthogonal)) < 1e-5
+            assert std.f64.abs(consider_blood.math.dot(out.v_veto_hat, out.output)) < 1e-5
+        }
+    }
+}
+
+test "invariant 5 prop: circuit breaker orthogonality" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let dim: u64 = 8
+    let v_stop = Vec.with_capacity<f64>(dim)
+    let v_veto = Vec.with_capacity<f64>(dim)
+    let r_raw = Vec.with_capacity<f64>(dim)
+    for _ in 0..dim {
+        v_stop.push(random.int_span(-500, 500).to_f64() / 100.0)
+        v_veto.push(random.int_span(-500, 500).to_f64() / 100.0)
+        r_raw.push(random.int_span(-500, 500).to_f64() / 100.0)
+    }
+    random.assume(consider_blood.math.l2_norm(v_veto) > 0.05 && consider_blood.math.l2_norm(v_stop) > 0.05)
+    let v_hat = consider_blood.math.normalize_unit(v_veto)
+    let p = consider_blood.math.dot(v_hat, r_raw)
+    if p <= 0.05 {
+        let boost = 0.5 - p
+        for i in 0..dim { r_raw[i] += boost * v_hat[i] }
+    }
+    let cb = consider_blood.circuit_breaker.CircuitBreaker.new(v_stop, 0.7)?
+    let out = cb.apply_direct(r_raw, v_hat, 1.0)?
+    assert std.f64.abs(consider_blood.math.dot(out.v_veto_hat, out.output)) < 1e-5
+}

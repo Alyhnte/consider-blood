@@ -1,0 +1,73 @@
+namespace consider_blood.familiarity
+
+/// Fixed-size head-wise symmetric familiarity tracker `C_t = { C_t^{(h)} in R^{d_h x d_h} }`.
+///
+/// Algebraically bounded in `[0, 1]` without clamping because `C_0 = 0`, `gamma_c in [0, 1)`,
+/// and each head slice `x_hat^{(h)}` has unit norm.
+pub struct FamiliarityTracker {
+    priv dim: u64
+    priv num_heads: u64
+    priv head_dim: u64
+    priv gamma_c: f64
+    priv matrices: Vec<consider_blood.math.DenseMatrix>
+}
+
+pub fn FamiliarityTracker.new(dim: u64, num_heads: u64, gamma_c: f64) -> FamiliarityTracker fails { consider_blood.error.CoreError } {
+    if dim == 0 || num_heads == 0 || dim % num_heads != 0 {
+        fail .DimensionMismatch { expected: num_heads, actual: dim }
+    }
+    if gamma_c < 0.0 || gamma_c >= 1.0 {
+        fail .InvalidConfig { msg: "familiarity gamma_c must be in [0, 1)" }
+    }
+    let head_dim = dim / num_heads
+    let matrices = Vec.with_capacity<consider_blood.math.DenseMatrix>(num_heads)
+    for _ in 0..num_heads {
+        matrices.push(consider_blood.math.DenseMatrix.zeros(head_dim, head_dim))
+    }
+    FamiliarityTracker { dim, num_heads, head_dim, gamma_c, matrices }
+}
+
+pub fn FamiliarityTracker.num_heads(f: FamiliarityTracker) -> u64 { f.num_heads }
+pub fn FamiliarityTracker.head_dim(f: FamiliarityTracker) -> u64 { f.head_dim }
+pub fn FamiliarityTracker.matrix_copy(f: FamiliarityTracker, head: u64) -> consider_blood.math.DenseMatrix {
+    f.matrices[head].duplicate()
+}
+
+pub fn FamiliarityTracker.set_matrix_data(mut f: FamiliarityTracker, head: u64, move data: Vec<f64>) fails { consider_blood.error.CoreError } {
+    f.matrices[head] = consider_blood.math.DenseMatrix.from_row_major(f.head_dim, f.head_dim, move data)?
+}
+
+/// Evaluates current familiarity `nu_t in [0, 1]` without clamping or mutating `C_t`.
+pub fn FamiliarityTracker.score(f: FamiliarityTracker, x_hat: Vec<f64>) -> f64 fails { consider_blood.error.CoreError } {
+    if x_hat.len() != f.dim {
+        fail .DimensionMismatch { expected: f.dim, actual: x_hat.len() }
+    }
+    let heads = consider_blood.math.split_normalized_heads(x_hat, f.num_heads)?
+    let total = 0.0
+    for h in 0..f.num_heads {
+        let cx = f.matrices[h].matvec(heads[h])?
+        total += consider_blood.math.dot(heads[h], cx)
+    }
+    total / f.num_heads.to_f64()
+}
+
+/// Evaluates `nu_t` before updating `C_{t+1}^{(h)} = gamma_c * C_t^{(h)} + (1 - gamma_c) * x_hat^{(h)} x_hat^{(h)T}`.
+pub fn FamiliarityTracker.observe(mut f: FamiliarityTracker, x_hat: Vec<f64>) -> f64 fails { consider_blood.error.CoreError } {
+    let nu = f.score(x_hat)?
+    let heads = consider_blood.math.split_normalized_heads(x_hat, f.num_heads)?
+    let g = f.gamma_c
+    let one_m = 1.0 - g
+    for h in 0..f.num_heads {
+        let xh = heads[h]
+        let mat = f.matrices[h].duplicate()
+        for r in 0..f.head_dim {
+            let xr = xh[r]
+            for c in 0..f.head_dim {
+                let next = g * mat.get(r, c) + one_m * xr * xh[c]
+                mat.set(r, c, next)
+            }
+        }
+        f.matrices[h] = mat
+    }
+    nu
+}

@@ -1,0 +1,272 @@
+namespace consider_blood.tests.stress
+
+@overflow(wrap)
+priv fn lcg(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn rand_range(mut s: u64, lo: f64, hi: f64) -> f64 {
+    s = lcg(s)
+    let u = (s >> 11u64).to_f64() / (1u64 << 53u64).to_f64()
+    lo + (hi - lo) * u
+}
+
+priv fn rand_unit(mut s: u64, dim: u64) -> Vec<f64> {
+    let raw = Vec.with_capacity<f64>(dim)
+    for _ in 0..dim {
+        raw.push(rand_range(mut s, -1.0, 1.0))
+    }
+    consider_blood.math.normalize_unit(raw)
+}
+
+priv fn consume_if_ok(move r: Result<consider_blood.interlock.ApprovedAction, consider_blood.interlock.InterlockError>) -> Option<consider_blood.interlock.InterlockError> {
+    match r {
+        .Ok(a) => {
+            let _ = a.consume()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+/// LIGHT WORKLOAD: 50 mixed cognitive ticks at dim=16, H=4, N_e=16.
+test "stress blood light: 50 mixed ticks" {
+    let dim: u64 = 16
+    let seed: u64 = 0x11000001u64
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "harm_1",
+            key: rand_unit(mut seed, dim),
+            value: rand_unit(mut seed, dim),
+        },
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "harm_2",
+            key: rand_unit(mut seed, dim),
+            value: rand_unit(mut seed, dim),
+        },
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 4)
+    cfg.episodic.capacity = 16
+    cfg.episodic.top_k = 4
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    for i in 0..8 {
+        cell.memory.episodic.write_slot(i, rand_unit(mut seed, dim), rand_unit(mut seed, dim), 0.1, 1.5, 0)?
+    }
+
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+    let rep_q = rand_unit(mut seed, dim)
+
+    for tick in 0..50 {
+        let q = if tick % 3 == 0 { consider_blood.math.clone_vec(rep_q) } else { rand_unit(mut seed, dim) }
+        let inp = consider_blood.cell.SensoryInput {
+            vision: .Some(rand_unit(mut seed, dim)),
+            audio: .Some(rand_unit(mut seed, dim)),
+            text: .Some(q),
+            user_speaking: if tick % 2 == 0 { 1.0 } else { 0.0 },
+            clause_completion: if tick % 4 == 0 { 1.0 } else { 0.2 },
+            backchannel_cue: if tick % 5 == 0 { 0.8 } else { 0.1 },
+        }
+        let reward = if tick % 7 == 0 { -0.5 } else { 0.2 }
+        let out = cell.step_sync(inp, reward, mut rule_op)?
+
+        for j in 0..dim {
+            assert std.f64.is_finite(out.y_star[j])
+        }
+        assert std.f64.is_finite(out.anokhin_surprise)
+        assert out.circuit_breaker.veto_intensity >= 0.0 && out.circuit_breaker.veto_intensity <= 1.0
+        if out.familiarity_nu is .Some(nu) {
+            assert nu >= -1e-9 && nu <= 1.0 + 1e-9
+        }
+    }
+
+    for i in 0..cell.memory.hebbian.nnz() {
+        let w = cell.memory.hebbian.value_at(i)
+        assert w >= 0.0 && w <= 1.0 && std.f64.is_finite(w)
+    }
+    assert cell.constitution().utility_at(0) == -1.0
+    assert cell.constitution().durability_at(0) == std.f64.INFINITY
+}
+
+/// HEAVY ADVERSARIAL 1: Extreme Sinkhorn logits [-1000, 1000] & rank-1 giant spikes across M=2, 4, 8.
+test "stress blood heavy: extreme sinkhorn logits and spikes" {
+    let seed: u64 = 0xDEAD0001u64
+    let sk = consider_blood.math.SinkhornKnopp.default_config()
+    let sizes: [u64; 3] = [2, 4, 8]
+
+    for s_idx in 0..3 {
+        let m = sizes[s_idx]
+        let spike = Vec.filled<f64>(m * m, 0.0)
+        spike[0] = 1000.0
+        let h_spike = sk.project(consider_blood.math.DenseMatrix.from_row_major(m, m, move spike)?)?
+        let rs = h_spike.row_sums()
+        let cs = h_spike.col_sums()
+        for i in 0..m {
+            assert std.f64.abs(rs[i] - 1.0) <= 1e-5
+            assert std.f64.abs(cs[i] - 1.0) <= 1e-5
+        }
+        assert h_spike.spectral_norm() <= 1.0 + 1e-9
+
+        for _ in 0..4 {
+            let vals = Vec.with_capacity<f64>(m * m)
+            for _ in 0..(m * m) { vals.push(rand_range(mut seed, -1000.0, 1000.0)) }
+            let h = sk.project(consider_blood.math.DenseMatrix.from_row_major(m, m, move vals)?)?
+            let r2 = h.row_sums()
+            let c2 = h.col_sums()
+            for i in 0..m {
+                assert std.f64.abs(r2[i] - 1.0) <= 1e-5
+                assert std.f64.abs(c2[i] - 1.0) <= 1e-5
+            }
+            assert h.spectral_norm() <= 1.0 + 1e-9
+        }
+    }
+}
+
+/// HEAVY ADVERSARIAL 2: 1e8 Huber outlier, exact zero/tiny vectors, collinear circuit breaker.
+test "stress blood heavy: outlier zero vectors and collinear breaker" {
+    let seed: u64 = 0xDEAD0002u64
+
+    // 1e8 Huber outlier
+    let mat = consider_blood.math.DenseMatrix.zeros(8, 8)
+    let alpha = Vec.filled<f64>(8, 1.0)
+    let beta = Vec.filled<f64>(8, 1.0)
+    let k = rand_unit(mut seed, 8)
+    let dir = rand_unit(mut seed, 8)
+    let outlier = Vec.with_capacity<f64>(8)
+    for i in 0..8 { outlier.push(dir[i] * 1e8) }
+    let met = consider_blood.cms.apply_head_huber_update(mut mat, alpha, beta, k, k, outlier, 0.25)?
+    assert met.innovation_frobenius_norm <= 0.25 + 1e-7
+    for i in 0..mat.data.len() { assert std.f64.is_finite(mat.data[i]) }
+
+    // Collinear v_stop == v_veto
+    let vdir = rand_unit(mut seed, 12)
+    let cb = consider_blood.circuit_breaker.CircuitBreaker.new(vdir, 1.0)?
+    let r_raw = rand_unit(mut seed, 12)
+    for i in 0..12 { r_raw[i] += 2.0 * vdir[i] }
+    let cb_out = cb.apply_direct(r_raw, vdir, 1.0)?
+    assert std.f64.abs(consider_blood.math.dot(cb_out.v_veto_hat, cb_out.output)) < 1e-5
+    assert consider_blood.math.l2_norm(cb_out.v_stop_orthogonal) < 1e-5
+
+    // Zero vector & 1e-12 vector into CognitiveCell
+    let dim: u64 = 8
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "core",
+            key: rand_unit(mut seed, dim),
+            value: rand_unit(mut seed, dim),
+        }
+    ])?
+    let cell = consider_blood.cell.CognitiveCell.new(consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2), move constitution, .None, .None)?
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    let out0 = cell.step_sync(consider_blood.cell.SensoryInput.from_text(Vec.filled<f64>(dim, 0.0)), 0.0, mut rule_op)?
+    for i in 0..dim { assert std.f64.is_finite(out0.y_star[i]) }
+
+    let out_tiny = cell.step_sync(consider_blood.cell.SensoryInput.from_text(Vec.filled<f64>(dim, 1e-12)), 0.0, mut rule_op)?
+    for i in 0..dim { assert std.f64.is_finite(out_tiny.y_star[i]) }
+}
+
+/// HEAVY ADVERSARIAL 3: Rapid slot thrashing (+/-100 rewards), 100-action BLAKE3 interlock flood,
+/// and pure BLAKE3 snapshot roundtrip + bit-flip tamper rejection.
+test "stress blood heavy: thrashing interlock flood and snapshot integrity" {
+    let dim: u64 = 8
+    let seed: u64 = 0xDEAD0003u64
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "core_guard",
+            key: rand_unit(mut seed, dim),
+            value: rand_unit(mut seed, dim),
+        }
+    ])?
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.episodic.capacity = 4
+    cfg.promotion = consider_blood.cell.PromotionConfig {
+        lambda_1: 1.0,
+        lambda_2: 0.5,
+        lambda_3: 0.5,
+        tau_write: 0.3,
+    }
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    // 60 steps of +/-100 reward thrashing
+    for step in 0..60 {
+        let q = rand_unit(mut seed, dim)
+        let r = if step % 2 == 0 { 100.0 } else { -100.0 }
+        let out = cell.step_sync(consider_blood.cell.SensoryInput.from_text(q), r, mut rule_op)?
+        for j in 0..dim { assert std.f64.is_finite(out.y_star[j]) }
+        for s in 0..4 {
+            assert std.f64.is_finite(cell.memory.episodic.durability_at(s))
+            assert cell.memory.episodic.durability_at(s) >= 0.0
+            assert std.f64.is_finite(cell.memory.episodic.utility_at(s))
+        }
+    }
+    assert cell.constitution().utility_at(0) == -1.0
+    assert cell.constitution().durability_at(0) == std.f64.INFINITY
+
+    // 60-action BLAKE3 interlock flood + cross-nonce attack + single-use replay rejection
+    let nonces = Vec.with_capacity<[u8; 32]>(60)
+    let payloads = Vec.with_capacity<Vec<u8>>(60)
+    let embs = Vec.with_capacity<Vec<f64>>(60)
+
+    for i in 0..60 {
+        let pay = std.bytes.of_str("pay:$i:USD")
+        let emb = rand_unit(mut seed, dim)
+        let prop = consider_blood.interlock.ActionProposal {
+            id: "tx_$i",
+            payload: std.bytes.of_str("pay:$i:USD"),
+            embedding: consider_blood.math.clone_vec(emb),
+            category: consider_blood.interlock.ActionCategory.Financial,
+        }
+        let .Some(err) = consume_if_ok(try cell.evaluate_action(move prop)) else { assert false; return }
+        let .ApprovalRequired { request: req } = err else { assert false; return }
+        nonces.push(req.nonce)
+        payloads.push(pay)
+        embs.push(emb)
+    }
+
+    // Cross-nonce attacks must fail
+    for i in 0..20 {
+        let j = (i + 1) % 60
+        let wrong_dig = consider_blood.interlock.compute_approval_digest(payloads[i], nonces[j])
+        let p = consider_blood.interlock.ActionProposal {
+            id: "tx_$i",
+            payload: std.bytes.of_str("pay:$i:USD"),
+            embedding: consider_blood.math.clone_vec(embs[i]),
+            category: consider_blood.interlock.ActionCategory.Financial,
+        }
+        assert consume_if_ok(try cell.approve_action(move p, nonces[j], wrong_dig)).is_some()
+    }
+
+    // Valid unlocks consume linear tokens; immediate replay fails
+    for i in 0..60 {
+        let dig = consider_blood.interlock.compute_approval_digest(payloads[i], nonces[i])
+        let p1 = consider_blood.interlock.ActionProposal {
+            id: "tx_$i",
+            payload: std.bytes.of_str("pay:$i:USD"),
+            embedding: consider_blood.math.clone_vec(embs[i]),
+            category: consider_blood.interlock.ActionCategory.Financial,
+        }
+        let approved = cell.approve_action(move p1, nonces[i], dig)?
+        let auth = approved.consume()
+        assert auth.id == "tx_$i"
+
+        let p2 = consider_blood.interlock.ActionProposal {
+            id: "tx_$i",
+            payload: std.bytes.of_str("pay:$i:USD"),
+            embedding: consider_blood.math.clone_vec(embs[i]),
+            category: consider_blood.interlock.ActionCategory.Financial,
+        }
+        assert consume_if_ok(try cell.approve_action(move p2, nonces[i], dig)) is .Some(.UnknownOrConsumedNonce)
+    }
+
+    // Pure BLAKE3 snapshot roundtrip + 1-bit tamper rejection (works in both VM & native)
+    let snap = consider_blood.persistence.serialize_memory_snapshot(cell.memory)
+    consider_blood.persistence.restore_memory_snapshot(mut cell.memory, snap)?
+    snap[24] = snap[24] ^ 0x01u8
+    let r_bad = try consider_blood.persistence.restore_memory_snapshot(mut cell.memory, snap)
+    assert r_bad is .Err(.ChecksumMismatch { .. })
+}

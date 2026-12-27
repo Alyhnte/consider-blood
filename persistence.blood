@@ -1,0 +1,159 @@
+namespace consider_blood.persistence
+
+// Tamper-evident BLAKE3-signed binary snapshot for online LiveMemoryState.
+//
+// ConstitutionalCore is deliberately excluded so disk snapshots can never modify
+// constitutional rules. File I/O uses Blood's std.sys.Fs service so tests can run
+// deterministically under `provide { std.sys.MemFs }`.
+
+const SNAPSHOT_MAGIC: str = "CBLD0001"
+
+pub fn serialize_memory_snapshot(memory: consider_blood.memory.LiveMemoryState) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(4096)
+    buf.push_str(SNAPSHOT_MAGIC)
+    buf.push_u64_le(memory.dim())
+    buf.push_u64_le(memory.episodic.capacity())
+    buf.push_u64_le(memory.cms.num_timescales())
+    buf.push_u64_le(memory.cms.num_heads())
+
+    let dim = memory.dim()
+    let cap = memory.episodic.capacity()
+    for i in 0..cap {
+        let occ: u8 = if memory.episodic.is_occupied(i) { 1 } else { 0 }
+        buf.push_byte(occ)
+        buf.push_u64_le(memory.episodic.utility_at(i).to_bits())
+        buf.push_u64_le(memory.episodic.durability_at(i).to_bits())
+        buf.push_u64_le(memory.episodic.last_access_at(i))
+        let k = memory.episodic.key_at(i)
+        let v = memory.episodic.value_at(i)
+        for j in 0..dim { buf.push_u64_le(k[j].to_bits()) }
+        for j in 0..dim { buf.push_u64_le(v[j].to_bits()) }
+    }
+
+    for c in 0..memory.cms.num_timescales() {
+        for h in 0..memory.cms.num_heads() {
+            let mat = memory.cms.matrix_copy(c, h)
+            for idx in 0..mat.data.len() {
+                buf.push_u64_le(mat.data[idx].to_bits())
+            }
+        }
+    }
+
+    let nnz = memory.hebbian.nnz()
+    buf.push_u64_le(nnz)
+    for i in 0..(cap + 1) { buf.push_u64_le(memory.hebbian.row_ptr_at(i)) }
+    for i in 0..nnz { buf.push_u64_le(memory.hebbian.col_idx_at(i)) }
+    for i in 0..nnz { buf.push_u64_le(memory.hebbian.value_at(i).to_bits()) }
+
+    for h in 0..memory.familiarity.num_heads() {
+        let mat = memory.familiarity.matrix_copy(h)
+        for idx in 0..mat.data.len() {
+            buf.push_u64_le(mat.data[idx].to_bits())
+        }
+    }
+
+    let digest = std.hash.blake3(buf)
+    for i in 0..32 {
+        buf.push_byte(digest[i])
+    }
+    buf
+}
+
+pub fn restore_memory_snapshot(mut memory: consider_blood.memory.LiveMemoryState, bytes: [u8]) fails { consider_blood.error.CoreError } {
+    if bytes.len() < 8 + 32 + 32 {
+        fail .InvalidData { msg: "memory snapshot too short" }
+    }
+    let payload_len = bytes.len() - 32
+    let computed = std.hash.blake3(bytes[0..payload_len])
+    if !std.crypto.ct_eq(computed, bytes[payload_len..bytes.len()]) {
+        fail .ChecksumMismatch { msg: "memory snapshot BLAKE3 checksum failed" }
+    }
+    let magic = std.bytes.of_str(SNAPSHOT_MAGIC)
+    if !std.crypto.ct_eq(bytes[0..8], magic) {
+        fail .InvalidData { msg: "invalid memory snapshot magic header" }
+    }
+
+    let pos: u64 = 8
+    let dim = read_u64_le(bytes, mut pos, payload_len)?
+    let cap = read_u64_le(bytes, mut pos, payload_len)?
+    let num_ts = read_u64_le(bytes, mut pos, payload_len)?
+    let num_heads = read_u64_le(bytes, mut pos, payload_len)?
+
+    if dim != memory.dim() || cap != memory.episodic.capacity() || num_ts != memory.cms.num_timescales() || num_heads != memory.cms.num_heads() {
+        fail .DimensionMismatch { expected: memory.dim(), actual: dim }
+    }
+
+    for i in 0..cap {
+        let occ = read_u8(bytes, mut pos, payload_len)? != 0
+        let util = std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)
+        let dur = std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)
+        let last_acc = read_u64_le(bytes, mut pos, payload_len)?
+        let k = Vec.with_capacity<f64>(dim)
+        for _ in 0..dim { k.push(std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)) }
+        let v = Vec.with_capacity<f64>(dim)
+        for _ in 0..dim { v.push(std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)) }
+        if occ {
+            memory.episodic.write_slot(i, k, v, util, dur, last_acc)?
+        } else {
+            memory.episodic.clear_slot(i)
+        }
+    }
+
+    let mat_len = memory.cms.head_dim() * memory.cms.head_dim()
+    for c in 0..num_ts {
+        for h in 0..num_heads {
+            let vals = Vec.with_capacity<f64>(mat_len)
+            for _ in 0..mat_len { vals.push(std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)) }
+            memory.cms.set_matrix_data(c, h, move vals)?
+        }
+    }
+
+    let nnz = read_u64_le(bytes, mut pos, payload_len)?
+    let rp = Vec.with_capacity<u64>(cap + 1)
+    for _ in 0..(cap + 1) { rp.push(read_u64_le(bytes, mut pos, payload_len)?) }
+    let ci = Vec.with_capacity<u64>(nnz)
+    for _ in 0..nnz { ci.push(read_u64_le(bytes, mut pos, payload_len)?) }
+    let va = Vec.with_capacity<f64>(nnz)
+    for _ in 0..nnz { va.push(std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)) }
+    memory.hebbian.replace_raw_csr(move rp, move ci, move va)?
+
+    let fam_len = memory.familiarity.head_dim() * memory.familiarity.head_dim()
+    for h in 0..num_heads {
+        let vals = Vec.with_capacity<f64>(fam_len)
+        for _ in 0..fam_len { vals.push(std.f64.from_bits(read_u64_le(bytes, mut pos, payload_len)?)) }
+        memory.familiarity.set_matrix_data(h, move vals)?
+    }
+}
+
+/// Saves a `BLAKE3`-signed memory snapshot using Blood's `std.sys.Fs` service.
+pub fn save_snapshot_file(memory: consider_blood.memory.LiveMemoryState, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = serialize_memory_snapshot(memory)
+    std.sys.Fs.write(path, data)?
+}
+
+/// Loads and verifies a `BLAKE3`-signed memory snapshot using Blood's `std.sys.Fs` service.
+pub fn load_snapshot_file(mut memory: consider_blood.memory.LiveMemoryState, path: str) needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let bytes = std.sys.Fs.read(path)?
+    restore_memory_snapshot(mut memory, bytes)?
+}
+
+priv fn read_u8(bytes: [u8], mut pos: u64, limit: u64) -> u8 fails { consider_blood.error.CoreError } {
+    if pos + 1 > limit {
+        fail .InvalidData { msg: "unexpected EOF reading snapshot u8" }
+    }
+    let v = bytes[pos]
+    pos += 1
+    v
+}
+
+priv fn read_u64_le(bytes: [u8], mut pos: u64, limit: u64) -> u64 fails { consider_blood.error.CoreError } {
+    if pos + 8 > limit {
+        fail .InvalidData { msg: "unexpected EOF reading snapshot u64" }
+    }
+    let acc: u64 = 0
+    for shift in 0..8 {
+        acc |= (bytes[pos + shift].to_u64() << (shift * 8))
+    }
+    pos += 8
+    acc
+}

@@ -1,0 +1,730 @@
+namespace consider_blood.math
+
+/// Numerical stability floor used across norms and divisions.
+pub const EPS: f64 = 1e-7
+
+/// Row-major dense matrix stored in contiguous `f64` memory.
+pub struct DenseMatrix {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+}
+
+pub fn DenseMatrix.zeros(rows: u64, cols: u64) -> DenseMatrix {
+    let data = Vec.filled<f64>(rows * cols, 0.0)
+    DenseMatrix { rows, cols, data }
+}
+
+pub fn DenseMatrix.identity(n: u64) -> DenseMatrix {
+    let mat = DenseMatrix.zeros(n, n)
+    for i in 0..n {
+        mat.data[i * n + i] = 1.0
+    }
+    mat
+}
+
+pub fn DenseMatrix.from_row_major(rows: u64, cols: u64, move data: Vec<f64>) -> DenseMatrix fails { consider_blood.error.CoreError } {
+    if data.len() != rows * cols {
+        fail .DimensionMismatch { expected: rows * cols, actual: data.len() }
+    }
+    DenseMatrix { rows, cols, data }
+}
+
+pub fn DenseMatrix.duplicate(m: DenseMatrix) -> DenseMatrix {
+    let data = Vec.with_capacity<f64>(m.data.len())
+    for i in 0..m.data.len() {
+        data.push(m.data[i])
+    }
+    DenseMatrix { rows: m.rows, cols: m.cols, data }
+}
+
+pub fn DenseMatrix.get(m: DenseMatrix, row: u64, col: u64) -> f64 {
+    m.data[row * m.cols + col]
+}
+
+pub fn DenseMatrix.set(mut m: DenseMatrix, row: u64, col: u64, val: f64) {
+    m.data[row * m.cols + col] = val
+}
+
+/// Computes `A * x`.
+pub fn DenseMatrix.matvec(m: DenseMatrix, x: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if x.len() != m.cols {
+        fail .DimensionMismatch { expected: m.cols, actual: x.len() }
+    }
+    let out = Vec.filled<f64>(m.rows, 0.0)
+    for r in 0..m.rows {
+        let row_off = r * m.cols
+        let acc = 0.0
+        for c in 0..m.cols {
+            acc += m.data[row_off + c] * x[c]
+        }
+        out[r] = acc
+    }
+    out
+}
+
+/// Computes `A^T * x`.
+pub fn DenseMatrix.matvec_transpose(m: DenseMatrix, x: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if x.len() != m.rows {
+        fail .DimensionMismatch { expected: m.rows, actual: x.len() }
+    }
+    let out = Vec.filled<f64>(m.cols, 0.0)
+    for r in 0..m.rows {
+        let xr = x[r]
+        if xr != 0.0 {
+            let row_off = r * m.cols
+            for c in 0..m.cols {
+                out[c] += m.data[row_off + c] * xr
+            }
+        }
+    }
+    out
+}
+
+/// Computes `self * rhs`.
+pub fn DenseMatrix.matmul(m: DenseMatrix, rhs: DenseMatrix) -> DenseMatrix fails { consider_blood.error.CoreError } {
+    if m.cols != rhs.rows {
+        fail .DimensionMismatch { expected: m.cols, actual: rhs.rows }
+    }
+    let out = DenseMatrix.zeros(m.rows, rhs.cols)
+    for r in 0..m.rows {
+        for c in 0..rhs.cols {
+            let acc = 0.0
+            for k in 0..m.cols {
+                acc += m.get(r, k) * rhs.get(k, c)
+            }
+            out.set(r, c, acc)
+        }
+    }
+    out
+}
+
+pub fn DenseMatrix.frobenius_norm(m: DenseMatrix) -> f64 {
+    let sum_sq = 0.0
+    for i in 0..m.data.len() {
+        let v = m.data[i]
+        sum_sq += v * v
+    }
+    std.f64.sqrt(sum_sq)
+}
+
+pub fn DenseMatrix.frobenius_diff(m: DenseMatrix, other: DenseMatrix) -> f64 fails { consider_blood.error.CoreError } {
+    if m.rows != other.rows || m.cols != other.cols {
+        fail .DimensionMismatch { expected: m.data.len(), actual: other.data.len() }
+    }
+    let sum_sq = 0.0
+    for i in 0..m.data.len() {
+        let d = m.data[i] - other.data[i]
+        sum_sq += d * d
+    }
+    std.f64.sqrt(sum_sq)
+}
+
+pub fn DenseMatrix.row_sums(m: DenseMatrix) -> Vec<f64> {
+    let sums = Vec.filled<f64>(m.rows, 0.0)
+    for r in 0..m.rows {
+        let acc = 0.0
+        for c in 0..m.cols {
+            acc += m.get(r, c)
+        }
+        sums[r] = acc
+    }
+    sums
+}
+
+pub fn DenseMatrix.col_sums(m: DenseMatrix) -> Vec<f64> {
+    let sums = Vec.filled<f64>(m.cols, 0.0)
+    for r in 0..m.rows {
+        for c in 0..m.cols {
+            sums[c] += m.get(r, c)
+        }
+    }
+    sums
+}
+
+/// Computes exact spectral norm (largest singular value) via Jacobi eigendecomposition of the Gram matrix.
+pub fn DenseMatrix.spectral_norm(m: DenseMatrix) -> f64 {
+    if m.rows == 0 || m.cols == 0 {
+        return 0.0
+    }
+    let n = if m.rows < m.cols { m.rows } else { m.cols }
+    let gram = Vec.filled<f64>(n * n, 0.0)
+    if m.cols <= m.rows {
+        for i in 0..n {
+            for j in i..n {
+                let acc = 0.0
+                for r in 0..m.rows {
+                    acc += m.get(r, i) * m.get(r, j)
+                }
+                gram[i * n + j] = acc
+                gram[j * n + i] = acc
+            }
+        }
+    } else {
+        for i in 0..n {
+            for j in i..n {
+                let acc = 0.0
+                for c in 0..m.cols {
+                    acc += m.get(i, c) * m.get(j, c)
+                }
+                gram[i * n + j] = acc
+                gram[j * n + i] = acc
+            }
+        }
+    }
+    let max_eig = jacobi_max_eigenvalue(mut gram, n, 25 * n * n)
+    if max_eig <= 0.0 { 0.0 } else { std.f64.sqrt(max_eig) }
+}
+
+priv fn jacobi_max_eigenvalue(mut a: Vec<f64>, n: u64, max_sweeps: u64) -> f64 {
+    if n == 1 {
+        return a[0]
+    }
+    let tol = 1e-13
+    for _ in 0..max_sweeps {
+        let p: u64 = 0
+        let q: u64 = 1
+        let max_off = 0.0
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let v = std.f64.abs(a[i * n + j])
+                if v > max_off {
+                    max_off = v
+                    p = i
+                    q = j
+                }
+            }
+        }
+        if max_off < tol {
+            break
+        }
+        let app = a[p * n + p]
+        let aqq = a[q * n + q]
+        let apq = a[p * n + q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if tau >= 0.0 {
+            1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+        } else {
+            -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+        }
+        let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+        let s = t * c
+
+        a[p * n + p] = app - t * apq
+        a[q * n + q] = aqq + t * apq
+        a[p * n + q] = 0.0
+        a[q * n + p] = 0.0
+
+        for k in 0..n {
+            if k != p && k != q {
+                let akp = a[k * n + p]
+                let akq = a[k * n + q]
+                let new_kp = c * akp - s * akq
+                let new_kq = s * akp + c * akq
+                a[k * n + p] = new_kp
+                a[p * n + k] = new_kp
+                a[k * n + q] = new_kq
+                a[q * n + k] = new_kq
+            }
+        }
+    }
+    let best = std.f64.NEG_INFINITY
+    for i in 0..n {
+        let d = a[i * n + i]
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Sinkhorn-Knopp projection onto the Birkhoff polytope `B_M` of doubly stochastic matrices:
+/// `H_res = Sinkhorn-Knopp(exp(tilde_H_res))`.
+@derive(Copy)
+pub struct SinkhornKnopp {
+    pub max_iters: u64
+    pub tolerance: f64
+}
+
+pub fn SinkhornKnopp.default_config() -> SinkhornKnopp {
+    SinkhornKnopp { max_iters: 200, tolerance: 1e-10 }
+}
+
+pub fn SinkhornKnopp.project(sk: SinkhornKnopp, tilde_h_res: DenseMatrix) -> DenseMatrix fails { consider_blood.error.CoreError } {
+    let m = tilde_h_res.rows
+    if m == 0 || m != tilde_h_res.cols {
+        fail .InvalidConfig { msg: "SinkhornKnopp requires a non-empty square matrix" }
+    }
+
+    let max_logit = std.f64.NEG_INFINITY
+    for i in 0..tilde_h_res.data.len() {
+        let v = tilde_h_res.data[i]
+        if !std.f64.is_finite(v) {
+            fail .NumericalInstability { msg: "non-finite logits supplied to SinkhornKnopp" }
+        }
+        if v > max_logit {
+            max_logit = v
+        }
+    }
+
+    // Precompute A_{ij} = exp(max(L_{ij} - max_logit, -40.0)) ONCE.
+    // Since A_{ij} in [4.2e-18, 1.0], linear scaling vectors (r, c) avoid all inner-loop exp/ln calls!
+    let a_mat = Vec.with_capacity<f64>(m * m)
+    for i in 0..(m * m) {
+        let shifted = tilde_h_res.data[i] - max_logit
+        let clamped = if shifted < -40.0 { -40.0 } else { shifted }
+        a_mat.push(std.f64.exp(clamped))
+    }
+
+    let r_scale = Vec.filled<f64>(m, 1.0)
+    let c_scale = Vec.filled<f64>(m, 1.0)
+
+    // Phase A: Zero-exp linear Sinkhorn-Knopp scaling iterations (r_i = 1 / (A c)_i, c_j = 1 / (A^T r)_j).
+    let warm = if sk.max_iters < 32 { sk.max_iters } else { 32 }
+    let converged = for iter in 0..warm {
+        for i in 0..m {
+            let row_off = i * m
+            let sum = 0.0
+            for j in 0..m {
+                sum += a_mat[row_off + j] * c_scale[j]
+            }
+            if sum > 0.0 {
+                r_scale[i] = 1.0 / sum
+            }
+        }
+        for j in 0..m {
+            let sum = 0.0
+            for i in 0..m {
+                sum += a_mat[i * m + j] * r_scale[i]
+            }
+            if sum > 0.0 {
+                c_scale[j] = 1.0 / sum
+            }
+        }
+        if (iter + 1) % 4 == 0 {
+            let max_err = 0.0
+            for i in 0..m {
+                let row_off = i * m
+                let rs = 0.0
+                for j in 0..m {
+                    rs += a_mat[row_off + j] * c_scale[j]
+                }
+                let err = std.f64.abs(r_scale[i] * rs - 1.0)
+                if err > max_err { max_err = err }
+            }
+            if max_err < sk.tolerance {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    // Phase B: Damped Newton acceleration on the strictly convex Sinkhorn dual potential
+    // using P_{ij} = A_{ij} * exp(u_i) * exp(v_j) (only 2m exp() calls per step, never m^2).
+    if !converged && m >= 2 {
+        let u = Vec.with_capacity<f64>(m)
+        let v = Vec.with_capacity<f64>(m)
+        for i in 0..m {
+            u.push(std.f64.ln(r_scale[i]))
+            v.push(std.f64.ln(c_scale[i]))
+        }
+        let v0 = v[0]
+        for i in 0..m {
+            u[i] += v0
+            v[i] -= v0
+        }
+        let dim = 2 * m - 1
+        for _ in 0..sk.max_iters {
+            let (obj, r_sums, c_sums, p_mat) = eval_sinkhorn_dual(a_mat, u, v, m)
+            let max_err = 0.0
+            for i in 0..m {
+                let re = std.f64.abs(r_sums[i] - 1.0)
+                let ce = std.f64.abs(c_sums[i] - 1.0)
+                if re > max_err { max_err = re }
+                if ce > max_err { max_err = ce }
+            }
+            if max_err < sk.tolerance {
+                break
+            }
+
+            let grad = Vec.filled<f64>(dim, 0.0)
+            for i in 0..m {
+                grad[i] = r_sums[i] - 1.0
+            }
+            for j in 1..m {
+                grad[m + j - 1] = c_sums[j] - 1.0
+            }
+
+            let hess = Vec.filled<f64>(dim * dim, 0.0)
+            for i in 0..m {
+                hess[i * dim + i] = r_sums[i] + 1e-12
+            }
+            for j in 1..m {
+                let idx = m + j - 1
+                hess[idx * dim + idx] = c_sums[j] + 1e-12
+            }
+            for i in 0..m {
+                for j in 1..m {
+                    let idx = m + j - 1
+                    let pij = p_mat[i * m + j]
+                    hess[i * dim + idx] = pij
+                    hess[idx * dim + i] = pij
+                }
+            }
+
+            let neg_grad = Vec.with_capacity<f64>(dim)
+            for i in 0..dim {
+                neg_grad.push(-grad[i])
+            }
+            let .Some(step_dir) = solve_linear_system(mut hess, neg_grad, dim) else { break }
+
+            let dir_deriv = 0.0
+            for i in 0..dim {
+                dir_deriv += grad[i] * step_dir[i]
+            }
+            if dir_deriv >= 0.0 {
+                break
+            }
+
+            let alpha = 1.0
+            let accepted = for _ in 0..25 {
+                let u_try = Vec.with_capacity<f64>(m)
+                for i in 0..m {
+                    u_try.push(u[i] + alpha * step_dir[i])
+                }
+                let v_try = Vec.filled<f64>(m, 0.0)
+                for j in 1..m {
+                    v_try[j] = v[j] + alpha * step_dir[m + j - 1]
+                }
+                let (obj_try, _, _, _) = eval_sinkhorn_dual(a_mat, u_try, v_try, m)
+                if std.f64.is_finite(obj_try) && obj_try <= obj + 1e-4 * alpha * dir_deriv {
+                    u = u_try
+                    v = v_try
+                    break true
+                }
+                alpha *= 0.5
+            } else {
+                false
+            }
+            if !accepted {
+                break
+            }
+        }
+        for i in 0..m {
+            r_scale[i] = std.f64.exp(u[i])
+            c_scale[i] = std.f64.exp(v[i])
+        }
+    }
+
+    let data = Vec.with_capacity<f64>(m * m)
+    for i in 0..m {
+        let ri = r_scale[i]
+        let row_off = i * m
+        for j in 0..m {
+            data.push(a_mat[row_off + j] * ri * c_scale[j])
+        }
+    }
+
+    // Infinitesimal downward guard so Schur's test guarantees spectral norm <= 1.0 strictly.
+    let max_marginal = 0.0
+    for r in 0..m {
+        let rs = 0.0
+        for c in 0..m { rs += data[r * m + c] }
+        if rs > max_marginal { max_marginal = rs }
+    }
+    for c in 0..m {
+        let cs = 0.0
+        for r in 0..m { cs += data[r * m + c] }
+        if cs > max_marginal { max_marginal = cs }
+    }
+    if max_marginal > 1.0 {
+        let scale = 1.0 / (max_marginal + 1e-12)
+        for i in 0..(m * m) {
+            data[i] *= scale
+        }
+    }
+
+    DenseMatrix.from_row_major(m, m, move data)?
+}
+
+priv fn eval_sinkhorn_dual(a_mat: Vec<f64>, u: Vec<f64>, v: Vec<f64>, m: u64) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let eu = Vec.with_capacity<f64>(m)
+    let ev = Vec.with_capacity<f64>(m)
+    let u_sum = 0.0
+    let v_sum = 0.0
+    for i in 0..m {
+        eu.push(std.f64.exp(u[i]))
+        ev.push(std.f64.exp(v[i]))
+        u_sum += u[i]
+        v_sum += v[i]
+    }
+    let p_mat = Vec.filled<f64>(m * m, 0.0)
+    let r_sums = Vec.filled<f64>(m, 0.0)
+    let c_sums = Vec.filled<f64>(m, 0.0)
+    let total_p = 0.0
+    for i in 0..m {
+        let eui = eu[i]
+        let row_off = i * m
+        for j in 0..m {
+            let p = a_mat[row_off + j] * eui * ev[j]
+            p_mat[row_off + j] = p
+            r_sums[i] += p
+            c_sums[j] += p
+            total_p += p
+        }
+    }
+    (total_p - u_sum - v_sum, r_sums, c_sums, p_mat)
+}
+
+priv fn solve_linear_system(mut a: Vec<f64>, b: Vec<f64>, n: u64) -> Option<Vec<f64>> {
+    let rhs = Vec.with_capacity<f64>(n)
+    for i in 0..n { rhs.push(b[i]) }
+
+    for col in 0..n {
+        let pivot_row = col
+        let max_abs = std.f64.abs(a[col * n + col])
+        for r in (col + 1)..n {
+            let val = std.f64.abs(a[r * n + col])
+            if val > max_abs {
+                max_abs = val
+                pivot_row = r
+            }
+        }
+        if max_abs < 1e-15 {
+            return .None
+        }
+        if pivot_row != col {
+            for k in col..n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[pivot_row * n + k]
+                a[pivot_row * n + k] = tmp
+            }
+            let tmp_r = rhs[col]
+            rhs[col] = rhs[pivot_row]
+            rhs[pivot_row] = tmp_r
+        }
+        let pivot = a[col * n + col]
+        for r in (col + 1)..n {
+            let factor = a[r * n + col] / pivot
+            if factor != 0.0 {
+                a[r * n + col] = 0.0
+                for k in (col + 1)..n {
+                    a[r * n + k] -= factor * a[col * n + k]
+                }
+                rhs[r] -= factor * rhs[col]
+            }
+        }
+    }
+
+    let x = Vec.filled<f64>(n, 0.0)
+    for step in 0..n {
+        let r = n - 1 - step
+        let sum = rhs[r]
+        for k in (r + 1)..n {
+            sum -= a[r * n + k] * x[k]
+        }
+        let xr = sum / a[r * n + r]
+        if !std.f64.is_finite(xr) {
+            return .None
+        }
+        x[r] = xr
+    }
+    .Some(x)
+}
+
+// ---------------------------------------------------------------------------
+// Vector Primitives
+// ---------------------------------------------------------------------------
+
+pub fn clone_vec(x: Vec<f64>) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() { out.push(x[i]) }
+    out
+}
+
+pub fn dot(x: Vec<f64>, y: Vec<f64>) -> f64 {
+    let acc = 0.0
+    for i in 0..x.len() {
+        acc += x[i] * y[i]
+    }
+    acc
+}
+
+pub fn l2_norm(x: Vec<f64>) -> f64 {
+    let acc = 0.0
+    for i in 0..x.len() {
+        acc += x[i] * x[i]
+    }
+    std.f64.sqrt(acc)
+}
+
+pub fn l2_distance(x: Vec<f64>, y: Vec<f64>) -> f64 {
+    let acc = 0.0
+    for i in 0..x.len() {
+        let d = x[i] - y[i]
+        acc += d * d
+    }
+    std.f64.sqrt(acc)
+}
+
+pub fn l1_norm(x: Vec<f64>) -> f64 {
+    let acc = 0.0
+    for i in 0..x.len() {
+        acc += std.f64.abs(x[i])
+    }
+    acc
+}
+
+pub fn normalize_unit(x: Vec<f64>) -> Vec<f64> {
+    let norm = l2_norm(x)
+    if norm <= EPS {
+        return Vec.filled<f64>(x.len(), 0.0)
+    }
+    let inv = 1.0 / norm
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() {
+        out.push(x[i] * inv)
+    }
+    out
+}
+
+pub fn normalize_with_eps(x: Vec<f64>) -> Vec<f64> {
+    let denom = l2_norm(x) + EPS
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() {
+        out.push(x[i] / denom)
+    }
+    out
+}
+
+pub fn rms_norm(x: Vec<f64>) -> Vec<f64> {
+    if x.is_empty() {
+        return []
+    }
+    let sum_sq = 0.0
+    for i in 0..x.len() {
+        sum_sq += x[i] * x[i]
+    }
+    let inv_rms = 1.0 / std.f64.sqrt(sum_sq / x.len().to_f64() + EPS)
+    let out = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() {
+        out.push(x[i] * inv_rms)
+    }
+    out
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + std.f64.exp(-x))
+    } else {
+        let ex = std.f64.exp(x)
+        ex / (1.0 + ex)
+    }
+}
+
+pub fn softmax(logits: Vec<f64>) -> Vec<f64> {
+    if logits.is_empty() {
+        return []
+    }
+    let max_val = std.f64.NEG_INFINITY
+    for i in 0..logits.len() {
+        if logits[i] > max_val { max_val = logits[i] }
+    }
+    let exps = Vec.with_capacity<f64>(logits.len())
+    let sum = 0.0
+    for i in 0..logits.len() {
+        let e = std.f64.exp(logits[i] - max_val)
+        sum += e
+        exps.push(e)
+    }
+    let out = Vec.with_capacity<f64>(logits.len())
+    if sum <= 0.0 {
+        let u = 1.0 / logits.len().to_f64()
+        return Vec.filled<f64>(logits.len(), u)
+    }
+    for i in 0..logits.len() {
+        out.push(exps[i] / sum)
+    }
+    out
+}
+
+/// Retains only the `k` largest logits and applies softmax over them, setting all others to `0.0`.
+pub fn top_k_softmax(logits: Vec<f64>, k: u64) -> Vec<f64> {
+    let n = logits.len()
+    if n == 0 || k == 0 {
+        return Vec.filled<f64>(n, 0.0)
+    }
+    let k_eff = if k < n { k } else { n }
+
+    // Selection of top-k indices without external comparator allocations.
+    let chosen = Vec.filled<bool>(n, false)
+    let top_idx = Vec.with_capacity<u64>(k_eff)
+    let top_val = Vec.with_capacity<f64>(k_eff)
+
+    for _ in 0..k_eff {
+        let best_i: u64 = 0
+        let best_v = std.f64.NEG_INFINITY
+        let found = false
+        for i in 0..n {
+            if !chosen[i] && (!found || logits[i] > best_v) {
+                best_i = i
+                best_v = logits[i]
+                found = true
+            }
+        }
+        chosen[best_i] = true
+        top_idx.push(best_i)
+        top_val.push(best_v)
+    }
+
+    let max_v = top_val[0]
+    let exps = Vec.with_capacity<f64>(k_eff)
+    let sum = 0.0
+    for i in 0..k_eff {
+        let e = std.f64.exp(top_val[i] - max_v)
+        sum += e
+        exps.push(e)
+    }
+
+    let out = Vec.filled<f64>(n, 0.0)
+    if sum > 0.0 {
+        for i in 0..k_eff {
+            out[top_idx[i]] = exps[i] / sum
+        }
+    }
+    out
+}
+
+pub fn normalized_entropy(p: Vec<f64>) -> f64 {
+    let n = p.len()
+    if n <= 1 {
+        return 0.0
+    }
+    let ln_n = std.f64.ln(n.to_f64())
+    let h = 0.0
+    for i in 0..n {
+        let pi = if p[i] > 0.0 { p[i] } else { 0.0 }
+        if pi > 0.0 {
+            h -= pi * std.f64.ln(pi + EPS)
+        }
+    }
+    std.f64.clamp(h / ln_n, 0.0, 1.0)
+}
+
+pub fn split_normalized_heads(x: Vec<f64>, num_heads: u64) -> Vec<Vec<f64>> fails { consider_blood.error.CoreError } {
+    if num_heads == 0 || x.len() % num_heads != 0 {
+        fail .DimensionMismatch { expected: num_heads, actual: x.len() }
+    }
+    let head_dim = x.len() / num_heads
+    let heads = Vec.with_capacity<Vec<f64>>(num_heads)
+    for h in 0..num_heads {
+        let slice = Vec.with_capacity<f64>(head_dim)
+        let off = h * head_dim
+        for j in 0..head_dim {
+            slice.push(x[off + j])
+        }
+        heads.push(normalize_unit(slice))
+    }
+    heads
+}

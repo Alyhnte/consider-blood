@@ -1,0 +1,118 @@
+namespace consider_blood.memory
+
+/// Combined output of the 4-channel memory read operator (Stage 2).
+pub struct MemoryReadOutput {
+    pub r_0: Vec<f64>
+    pub r_1: Vec<f64>
+    pub r_2: Vec<f64>
+    pub r_3: Vec<f64>
+    pub r_raw: Vec<f64>
+    pub gates: [f64; 4]
+    pub episodic: consider_blood.episodic.EpisodicReadOutput
+    pub assoc_l1: f64
+}
+
+/// Complete mutable online memory state paired with frozen static engram store.
+pub struct LiveMemoryState {
+    priv dim: u64
+    pub engram: consider_blood.engram.StaticEngramStore
+    pub episodic: consider_blood.episodic.EpisodicMemory
+    pub cms: consider_blood.cms.CmsIntuitionMatrix
+    pub hebbian: consider_blood.hebbian.CsrSparseGraph
+    pub familiarity: consider_blood.familiarity.FamiliarityTracker
+    priv gate_w: consider_blood.math.DenseMatrix
+    priv gate_b: [f64; 4]
+}
+
+pub fn LiveMemoryState.new(
+    move engram: consider_blood.engram.StaticEngramStore,
+    move episodic: consider_blood.episodic.EpisodicMemory,
+    move cms: consider_blood.cms.CmsIntuitionMatrix,
+    move hebbian: consider_blood.hebbian.CsrSparseGraph,
+    move familiarity: consider_blood.familiarity.FamiliarityTracker
+) -> LiveMemoryState fails { consider_blood.error.CoreError } {
+    let dim = engram.dim()
+    if episodic.dim() != dim || cms.dim() != dim {
+        fail .DimensionMismatch { expected: dim, actual: episodic.dim() }
+    }
+    if hebbian.num_nodes() != episodic.capacity() {
+        fail .DimensionMismatch { expected: episodic.capacity(), actual: hebbian.num_nodes() }
+    }
+    LiveMemoryState {
+        dim,
+        engram,
+        episodic,
+        cms,
+        hebbian,
+        familiarity,
+        gate_w: consider_blood.math.DenseMatrix.zeros(4, dim + 4),
+        gate_b: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+pub fn LiveMemoryState.dim(m: LiveMemoryState) -> u64 { m.dim }
+
+/// Stage 2: Executes the 4-channel memory read operator `M_raw(q_hat; Z_t)`.
+pub fn LiveMemoryState.read_four_channels(
+    m: LiveMemoryState,
+    q_hat: Vec<f64>,
+    constitution: consider_blood.constitution.ConstitutionalCore,
+    anokhin_surprise: f64
+) -> MemoryReadOutput fails { consider_blood.error.CoreError } {
+    if q_hat.len() != m.dim {
+        fail .DimensionMismatch { expected: m.dim, actual: q_hat.len() }
+    }
+    let r_0 = m.engram.lookup(q_hat)?
+    let ep = m.episodic.read(q_hat, constitution)?
+    let r_2 = m.cms.read(q_hat)?
+
+    let w_a_ep = m.hebbian.normalized_matvec(ep.a_ep)?
+    let assoc_l1 = consider_blood.math.l1_norm(w_a_ep)
+    let denom = assoc_l1 + consider_blood.math.EPS
+    let r_3 = Vec.filled<f64>(m.dim, 0.0)
+    for i in 0..w_a_ep.len() {
+        let wa = w_a_ep[i]
+        if wa != 0.0 {
+            let coeff = wa / denom
+            let vi = m.episodic.value_at(i)
+            for j in 0..m.dim {
+                r_3[j] += coeff * vi[j]
+            }
+        }
+    }
+
+    let gate_in = Vec.with_capacity<f64>(m.dim + 4)
+    for j in 0..m.dim { gate_in.push(q_hat[j]) }
+    gate_in.push(ep.entropy_norm)
+    gate_in.push(consider_blood.math.l2_distance(ep.r_1, r_2))
+    gate_in.push(assoc_l1)
+    gate_in.push(anokhin_surprise)
+
+    let logits = m.gate_w.matvec(gate_in)?
+    for j in 0..4 {
+        logits[j] += m.gate_b[j]
+    }
+    let g_vec = consider_blood.math.softmax(logits)
+    let gates: [f64; 4] = [g_vec[0], g_vec[1], g_vec[2], g_vec[3]]
+
+    let n0 = consider_blood.math.rms_norm(r_0)
+    let n1 = consider_blood.math.rms_norm(ep.r_1)
+    let n2 = consider_blood.math.rms_norm(r_2)
+    let n3 = consider_blood.math.rms_norm(r_3)
+
+    let r_raw = Vec.filled<f64>(m.dim, 0.0)
+    for j in 0..m.dim {
+        r_raw[j] = gates[0] * n0[j] + gates[1] * n1[j] + gates[2] * n2[j] + gates[3] * n3[j]
+    }
+
+    MemoryReadOutput {
+        r_0,
+        r_1: consider_blood.math.clone_vec(ep.r_1),
+        r_2,
+        r_3,
+        r_raw,
+        gates,
+        episodic: ep,
+        assoc_l1,
+    }
+}

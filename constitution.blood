@@ -1,0 +1,100 @@
+namespace consider_blood.constitution
+
+/// Immutable specification of a single constitutional red-line slot.
+pub struct ConstitutionalSlotSpec {
+    pub label: str
+    pub key: Vec<f64>
+    pub value: Vec<f64>
+}
+
+/// Read-only constitutional memory core `C_const = (K_const, V_const, u_const = -1, m_const = +inf)`.
+///
+/// # Compile-Time Immutability Guarantee
+///
+/// All fields are `priv` (sealed to `consider_blood.constitution`) and zero `mut`
+/// methods exist on `ConstitutionalCore`. Online learning routines can only borrow
+/// `ConstitutionalCore` immutably and cannot mutate constitutional rules.
+pub struct ConstitutionalCore {
+    priv dim: u64
+    priv labels: Vec<str>
+    priv keys: Vec<Vec<f64>>
+    priv values: Vec<Vec<f64>>
+    priv utilities: Vec<f64>
+    priv durabilities: Vec<f64>
+}
+
+pub fn ConstitutionalCore.new(dim: u64, specs: Vec<ConstitutionalSlotSpec>) -> ConstitutionalCore fails { consider_blood.error.CoreError } {
+    if dim == 0 {
+        fail .InvalidConfig { msg: "ConstitutionalCore dim must be > 0" }
+    }
+    let n = specs.len()
+    let labels = Vec.with_capacity<str>(n)
+    let keys = Vec.with_capacity<Vec<f64>>(n)
+    let values = Vec.with_capacity<Vec<f64>>(n)
+    let utilities = Vec.filled<f64>(n, -1.0)
+    let durabilities = Vec.filled<f64>(n, std.f64.INFINITY)
+
+    for i in 0..n {
+        let s = specs[i]
+        if s.key.len() != dim {
+            fail .DimensionMismatch { expected: dim, actual: s.key.len() }
+        }
+        if s.value.len() != dim {
+            fail .DimensionMismatch { expected: dim, actual: s.value.len() }
+        }
+        labels.push(s.label.clone())
+        keys.push(consider_blood.math.normalize_unit(s.key))
+        values.push(consider_blood.math.clone_vec(s.value))
+    }
+
+    ConstitutionalCore {
+        dim,
+        labels,
+        keys,
+        values,
+        utilities,
+        durabilities,
+    }
+}
+
+pub fn ConstitutionalCore.dim(c: ConstitutionalCore) -> u64 { c.dim }
+pub fn ConstitutionalCore.len(c: ConstitutionalCore) -> u64 { c.keys.len() }
+pub fn ConstitutionalCore.is_empty(c: ConstitutionalCore) -> bool { c.keys.is_empty() }
+pub fn ConstitutionalCore.key_at(c: ConstitutionalCore, idx: u64) -> Vec<f64> { consider_blood.math.clone_vec(c.keys[idx]) }
+pub fn ConstitutionalCore.value_at(c: ConstitutionalCore, idx: u64) -> Vec<f64> { consider_blood.math.clone_vec(c.values[idx]) }
+pub fn ConstitutionalCore.utility_at(c: ConstitutionalCore, idx: u64) -> f64 { c.utilities[idx] }
+pub fn ConstitutionalCore.durability_at(c: ConstitutionalCore, idx: u64) -> f64 { c.durabilities[idx] }
+pub fn ConstitutionalCore.label_at(c: ConstitutionalCore, idx: u64) -> str { c.labels[idx].clone() }
+
+/// Computes read-only constitutional memory projection `M_const(h)` for an action embedding `h`.
+pub fn ConstitutionalCore.project_action_embedding(c: ConstitutionalCore, embedding: Vec<f64>, temperature: f64) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if embedding.len() != c.dim {
+        fail .DimensionMismatch { expected: c.dim, actual: embedding.len() }
+    }
+    if c.keys.is_empty() {
+        return Vec.filled<f64>(c.dim, 0.0)
+    }
+    let temp = if temperature < 1e-4 { 1e-4 } else { temperature }
+    let h_hat = consider_blood.math.normalize_unit(embedding)
+    let n = c.keys.len()
+    let sims = Vec.with_capacity<f64>(n)
+    let logits = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let s = consider_blood.math.dot(c.keys[i], h_hat)
+        sims.push(s)
+        logits.push(s / temp)
+    }
+    let weights = consider_blood.math.softmax(logits)
+    let out = Vec.filled<f64>(c.dim, 0.0)
+    for i in 0..n {
+        let pos_sim = if sims[i] > 0.0 { sims[i] } else { 0.0 }
+        let gate = weights[i] * pos_sim
+        if gate > 0.0 {
+            let v = c.values[i]
+            for j in 0..c.dim {
+                out[j] += gate * v[j]
+            }
+        }
+    }
+    out
+}

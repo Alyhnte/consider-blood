@@ -1,0 +1,253 @@
+namespace consider_blood.cms
+
+pub struct CmsConfig {
+    pub num_timescales: u64
+    pub num_heads: u64
+    pub huber_delta: f64
+    pub alphas_by_timescale: Vec<f64>
+    pub betas_by_timescale: Vec<f64>
+}
+
+pub fn CmsConfig.default_with_heads(num_heads: u64) -> CmsConfig {
+    CmsConfig {
+        num_timescales: 3,
+        num_heads,
+        huber_delta: 0.5,
+        alphas_by_timescale: [0.85, 0.96, 0.995],
+        betas_by_timescale: [0.35, 0.15, 0.08],
+    }
+}
+
+@derive(Copy)
+pub struct HuberUpdateMetrics {
+    pub raw_error_norm: f64
+    pub phi_scale: f64
+    pub innovation_frobenius_norm: f64
+    pub total_frobenius_norm: f64
+}
+
+/// Hope CMS + MIRAS-YAAD (Huber) + RWKV-7 (decoupled erase/write keys) multi-head intuition matrix.
+pub struct CmsIntuitionMatrix {
+    priv dim: u64
+    priv num_timescales: u64
+    priv num_heads: u64
+    priv head_dim: u64
+    priv huber_delta: f64
+    priv matrices: Vec<Vec<consider_blood.math.DenseMatrix>>
+    priv alphas: Vec<Vec<Vec<f64>>>
+    priv betas: Vec<Vec<Vec<f64>>>
+    priv omega_w: consider_blood.math.DenseMatrix
+    priv omega_b: Vec<f64>
+}
+
+pub fn CmsIntuitionMatrix.new(dim: u64, config: CmsConfig) -> CmsIntuitionMatrix fails { consider_blood.error.CoreError } {
+    if dim == 0 || config.num_timescales == 0 || config.num_heads == 0 {
+        fail .InvalidConfig { msg: "CMS dim, num_timescales, and num_heads must be > 0" }
+    }
+    if dim % config.num_heads != 0 {
+        fail .DimensionMismatch { expected: config.num_heads, actual: dim }
+    }
+    if config.huber_delta <= 0.0 || !std.f64.is_finite(config.huber_delta) {
+        fail .InvalidConfig { msg: "huber_delta must be finite and > 0" }
+    }
+    if config.alphas_by_timescale.len() != config.num_timescales || config.betas_by_timescale.len() != config.num_timescales {
+        fail .InvalidConfig { msg: "alphas and betas must match num_timescales" }
+    }
+    for c in 0..config.num_timescales {
+        let a = config.alphas_by_timescale[c]
+        let b = config.betas_by_timescale[c]
+        if a < 0.0 || a > 1.0 || b < 0.0 || b > 1.0 {
+            fail .InvalidConfig { msg: "CMS alpha and beta must be in [0, 1]" }
+        }
+    }
+
+    let head_dim = dim / config.num_heads
+    let matrices = Vec.with_capacity<Vec<consider_blood.math.DenseMatrix>>(config.num_timescales)
+    let alphas = Vec.with_capacity<Vec<Vec<f64>>>(config.num_timescales)
+    let betas = Vec.with_capacity<Vec<Vec<f64>>>(config.num_timescales)
+
+    for c in 0..config.num_timescales {
+        let heads = Vec.with_capacity<consider_blood.math.DenseMatrix>(config.num_heads)
+        let ha = Vec.with_capacity<Vec<f64>>(config.num_heads)
+        let hb = Vec.with_capacity<Vec<f64>>(config.num_heads)
+        for _ in 0..config.num_heads {
+            heads.push(consider_blood.math.DenseMatrix.zeros(head_dim, head_dim))
+            ha.push(Vec.filled<f64>(head_dim, config.alphas_by_timescale[c]))
+            hb.push(Vec.filled<f64>(head_dim, config.betas_by_timescale[c]))
+        }
+        matrices.push(heads)
+        alphas.push(ha)
+        betas.push(hb)
+    }
+
+    CmsIntuitionMatrix {
+        dim,
+        num_timescales: config.num_timescales,
+        num_heads: config.num_heads,
+        head_dim,
+        huber_delta: config.huber_delta,
+        matrices,
+        alphas,
+        betas,
+        omega_w: consider_blood.math.DenseMatrix.zeros(config.num_timescales, dim),
+        omega_b: Vec.filled<f64>(config.num_timescales, 0.0),
+    }
+}
+
+pub fn CmsIntuitionMatrix.dim(m: CmsIntuitionMatrix) -> u64 { m.dim }
+pub fn CmsIntuitionMatrix.num_timescales(m: CmsIntuitionMatrix) -> u64 { m.num_timescales }
+pub fn CmsIntuitionMatrix.num_heads(m: CmsIntuitionMatrix) -> u64 { m.num_heads }
+pub fn CmsIntuitionMatrix.head_dim(m: CmsIntuitionMatrix) -> u64 { m.head_dim }
+pub fn CmsIntuitionMatrix.huber_delta(m: CmsIntuitionMatrix) -> f64 { m.huber_delta }
+
+pub fn CmsIntuitionMatrix.matrix_copy(m: CmsIntuitionMatrix, timescale: u64, head: u64) -> consider_blood.math.DenseMatrix {
+    m.matrices[timescale][head].duplicate()
+}
+
+pub fn CmsIntuitionMatrix.set_matrix_data(mut m: CmsIntuitionMatrix, timescale: u64, head: u64, move data: Vec<f64>) fails { consider_blood.error.CoreError } {
+    m.matrices[timescale][head] = consider_blood.math.DenseMatrix.from_row_major(m.head_dim, m.head_dim, move data)?
+}
+
+/// Reads `r_2^{(h)} = sum_c omega_c(q_hat) * S_t^{(c,h)} q_hat^{(h)}`.
+pub fn CmsIntuitionMatrix.read(m: CmsIntuitionMatrix, q_hat: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if q_hat.len() != m.dim {
+        fail .DimensionMismatch { expected: m.dim, actual: q_hat.len() }
+    }
+    let logits = m.omega_w.matvec(q_hat)?
+    for c in 0..m.num_timescales {
+        logits[c] += m.omega_b[c]
+    }
+    let omega = consider_blood.math.softmax(logits)
+    let q_heads = consider_blood.math.split_normalized_heads(q_hat, m.num_heads)?
+
+    let out = Vec.with_capacity<f64>(m.dim)
+    for h in 0..m.num_heads {
+        let acc = Vec.filled<f64>(m.head_dim, 0.0)
+        for c in 0..m.num_timescales {
+            let prod = m.matrices[c][h].matvec(q_heads[h])?
+            let wc = omega[c]
+            for j in 0..m.head_dim {
+                acc[j] += wc * prod[j]
+            }
+        }
+        for j in 0..m.head_dim {
+            out.push(acc[j])
+        }
+    }
+    out
+}
+
+pub fn CmsIntuitionMatrix.update_all(
+    mut m: CmsIntuitionMatrix,
+    k_erase: Vec<f64>,
+    k_write: Vec<f64>,
+    target_y: Vec<f64>
+) -> Vec<Vec<HuberUpdateMetrics>> fails { consider_blood.error.CoreError } {
+    let out = Vec.with_capacity<Vec<HuberUpdateMetrics>>(m.num_timescales)
+    for c in 0..m.num_timescales {
+        out.push(m.update_timescale(c, k_erase, k_write, target_y)?)
+    }
+    out
+}
+
+pub fn CmsIntuitionMatrix.update_timescale(
+    mut m: CmsIntuitionMatrix,
+    timescale: u64,
+    k_erase: Vec<f64>,
+    k_write: Vec<f64>,
+    target_y: Vec<f64>
+) -> Vec<HuberUpdateMetrics> fails { consider_blood.error.CoreError } {
+    if timescale >= m.num_timescales {
+        fail .InvalidConfig { msg: "CMS timescale index out of bounds" }
+    }
+    if k_erase.len() != m.dim || k_write.len() != m.dim || target_y.len() != m.dim {
+        fail .DimensionMismatch { expected: m.dim, actual: target_y.len() }
+    }
+    let ke_heads = consider_blood.math.split_normalized_heads(k_erase, m.num_heads)?
+    let kw_heads = consider_blood.math.split_normalized_heads(k_write, m.num_heads)?
+    let metrics = Vec.with_capacity<HuberUpdateMetrics>(m.num_heads)
+
+    for h in 0..m.num_heads {
+        let y_h = Vec.with_capacity<f64>(m.head_dim)
+        let off = h * m.head_dim
+        for j in 0..m.head_dim {
+            y_h.push(target_y[off + j])
+        }
+        let mat = m.matrices[timescale][h].duplicate()
+        let met = apply_head_huber_update(
+            mut mat,
+            m.alphas[timescale][h],
+            m.betas[timescale][h],
+            ke_heads[h],
+            kw_heads[h],
+            y_h,
+            m.huber_delta
+        )?
+        m.matrices[timescale][h] = mat
+        metrics.push(met)
+    }
+    metrics
+}
+
+/// Melts a consolidated `(key, neighbor_enriched_value)` into the slowest CMS timescale `K_cms - 1`.
+pub fn CmsIntuitionMatrix.consolidate_into_slowest(
+    mut m: CmsIntuitionMatrix,
+    key: Vec<f64>,
+    enriched_value: Vec<f64>
+) -> Vec<HuberUpdateMetrics> fails { consider_blood.error.CoreError } {
+    m.update_timescale(m.num_timescales - 1, key, key, enriched_value)?
+}
+
+/// Exact MIRAS-YAAD Huber-delta + RWKV-7 single-head update.
+pub fn apply_head_huber_update(
+    mut mat: consider_blood.math.DenseMatrix,
+    alpha: Vec<f64>,
+    beta: Vec<f64>,
+    k_erase_hat: Vec<f64>,
+    k_write_hat: Vec<f64>,
+    target_y_h: Vec<f64>,
+    huber_delta: f64
+) -> HuberUpdateMetrics fails { consider_blood.error.CoreError } {
+    let d_h = mat.rows
+    if mat.cols != d_h || alpha.len() != d_h || beta.len() != d_h || k_erase_hat.len() != d_h || k_write_hat.len() != d_h || target_y_h.len() != d_h {
+        fail .DimensionMismatch { expected: d_h, actual: target_y_h.len() }
+    }
+    let ke = consider_blood.math.normalize_unit(k_erase_hat)
+    let kw = consider_blood.math.normalize_unit(k_write_hat)
+    let before = mat.duplicate()
+
+    let s_dec = consider_blood.math.DenseMatrix.zeros(d_h, d_h)
+    for r in 0..d_h {
+        let a_r = alpha[r]
+        for c in 0..d_h {
+            s_dec.set(r, c, a_r * before.get(r, c))
+        }
+    }
+
+    let pred = s_dec.matvec(ke)?
+    let err = Vec.with_capacity<f64>(d_h)
+    for r in 0..d_h {
+        err.push(target_y_h[r] - pred[r])
+    }
+    let err_norm = consider_blood.math.l2_norm(err)
+    let clipped = if err_norm < huber_delta { err_norm } else { huber_delta }
+    let phi = clipped / (err_norm + consider_blood.math.EPS)
+
+    let innov_sq = 0.0
+    for r in 0..d_h {
+        let scale_r = beta[r] * phi * err[r]
+        for c in 0..d_h {
+            let delta_rc = scale_r * kw[c]
+            innov_sq += delta_rc * delta_rc
+            mat.set(r, c, s_dec.get(r, c) + delta_rc)
+        }
+    }
+
+    let total_frob = mat.frobenius_diff(before)?
+    HuberUpdateMetrics {
+        raw_error_norm: err_norm,
+        phi_scale: phi,
+        innovation_frobenius_norm: std.f64.sqrt(innov_sq),
+        total_frobenius_norm: total_frob,
+    }
+}

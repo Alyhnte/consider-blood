@@ -1,0 +1,209 @@
+namespace consider_blood.arbitrator
+
+@derive(Copy, Eq, Show)
+pub enum ComputeMode {
+    FastPath
+    RuleLoop
+}
+
+/// KAIST reliability arbitrator deciding between single-step fast recall and iterative rule loop.
+@derive(Copy)
+pub struct ReliabilityArbitrator {
+    pub tau_arbitrator: f64 = 0.55
+}
+
+pub fn ReliabilityArbitrator.default_config() -> ReliabilityArbitrator {
+    ReliabilityArbitrator {}
+}
+
+pub fn ReliabilityArbitrator.decide(
+    a: ReliabilityArbitrator,
+    max_similarity_rho: f64,
+    gate_engram_g0: f64,
+    entropy_norm: f64,
+    veto_intensity_iota: f64
+) -> (f64, ComputeMode) {
+    let best = if max_similarity_rho > gate_engram_g0 { max_similarity_rho } else { gate_engram_g0 }
+    let pos_best = if best > 0.0 { best } else { 0.0 }
+    let conf = (1.0 - std.f64.clamp(entropy_norm, 0.0, 1.0)) * (1.0 - std.f64.clamp(veto_intensity_iota, 0.0, 1.0)) * pos_best
+    let mode = if conf < a.tau_arbitrator { ComputeMode.RuleLoop } else { ComputeMode.FastPath }
+    (conf, mode)
+}
+
+/// Pluggable iterative latent-space rule operator `Phi_theta(q^{(s)}, m^{(s)})`.
+pub trait RuleOperator {
+    fn apply(mut op: Self, q_hat: Vec<f64>, memory_out: Vec<f64>, step: u64) -> Vec<f64> fails { consider_blood.error.CoreError }
+}
+
+/// Default bounded residual rule operator.
+pub struct DefaultRuleOperator {
+    priv dim: u64
+    priv w_q: consider_blood.math.DenseMatrix
+    priv w_m: consider_blood.math.DenseMatrix
+}
+
+pub fn DefaultRuleOperator.new(dim: u64) -> DefaultRuleOperator {
+    let w_q = consider_blood.math.DenseMatrix.zeros(dim, dim)
+    let w_m = consider_blood.math.DenseMatrix.zeros(dim, dim)
+    for i in 0..dim {
+        w_q.set(i, i, 0.5)
+        w_m.set(i, i, 0.5)
+    }
+    DefaultRuleOperator { dim, w_q, w_m }
+}
+
+impl RuleOperator for DefaultRuleOperator {
+    fn apply(mut op: DefaultRuleOperator, q_hat: Vec<f64>, memory_out: Vec<f64>, _step: u64) -> Vec<f64> fails { consider_blood.error.CoreError } {
+        if q_hat.len() != op.dim || memory_out.len() != op.dim {
+            fail .DimensionMismatch { expected: op.dim, actual: q_hat.len() }
+        }
+        let pq = op.w_q.matvec(q_hat)?
+        let pm = op.w_m.matvec(memory_out)?
+        let out = Vec.with_capacity<f64>(op.dim)
+        for i in 0..op.dim {
+            out.push(std.f64.tanh(pq[i] + pm[i]))
+        }
+        out
+    }
+}
+
+@derive(Copy)
+pub struct MhcConfig {
+    pub num_streams: u64 = 4
+    pub l_max: u64 = 4
+    pub tau_halt: f64 = 0.8
+    pub b_halt: f64 = 0.0
+}
+
+pub fn MhcConfig.default_config() -> MhcConfig {
+    MhcConfig {}
+}
+
+/// `M`-stream mHC working memory `X_t in R^{M x d}` with Sinkhorn-Knopp doubly stochastic mixing.
+pub struct MhcWorkingMemory {
+    priv num_streams: u64
+    priv dim: u64
+    priv state: consider_blood.math.DenseMatrix
+    priv sinkhorn: consider_blood.math.SinkhornKnopp
+    priv h_res_fast_logits: consider_blood.math.DenseMatrix
+    priv h_post_fast: Vec<f64>
+    priv h_res_loop_logits: consider_blood.math.DenseMatrix
+    priv h_pre_loop: Vec<f64>
+    priv h_post_loop: Vec<f64>
+    priv w_halt: Vec<f64>
+    priv b_halt: f64
+    priv tau_halt: f64
+    priv w_out: consider_blood.math.DenseMatrix
+    priv l_max: u64
+}
+
+pub fn MhcWorkingMemory.new(dim: u64, config: MhcConfig) -> MhcWorkingMemory fails { consider_blood.error.CoreError } {
+    if dim == 0 || config.num_streams == 0 || config.l_max == 0 {
+        fail .InvalidConfig { msg: "MhcWorkingMemory dim, num_streams, and l_max must be > 0" }
+    }
+    let m = config.num_streams
+    let diag = consider_blood.math.DenseMatrix.zeros(m, m)
+    for i in 0..m {
+        diag.set(i, i, 2.0)
+    }
+    let u = 1.0 / m.to_f64()
+    MhcWorkingMemory {
+        num_streams: m,
+        dim,
+        state: consider_blood.math.DenseMatrix.zeros(m, dim),
+        sinkhorn: consider_blood.math.SinkhornKnopp.default_config(),
+        h_res_fast_logits: diag.duplicate(),
+        h_post_fast: Vec.filled<f64>(m, u),
+        h_res_loop_logits: diag,
+        h_pre_loop: Vec.filled<f64>(m, u),
+        h_post_loop: Vec.filled<f64>(m, u),
+        w_halt: Vec.filled<f64>(dim, 0.0),
+        b_halt: config.b_halt,
+        tau_halt: config.tau_halt,
+        w_out: consider_blood.math.DenseMatrix.identity(dim),
+        l_max: config.l_max,
+    }
+}
+
+pub fn MhcWorkingMemory.l_max(wm: MhcWorkingMemory) -> u64 { wm.l_max }
+pub fn MhcWorkingMemory.rule_h_res(wm: MhcWorkingMemory) -> consider_blood.math.DenseMatrix fails { consider_blood.error.CoreError } {
+    wm.sinkhorn.project(wm.h_res_loop_logits)?
+}
+
+pub fn MhcWorkingMemory.apply_fast_update(mut wm: MhcWorkingMemory, y_star: Vec<f64>) fails { consider_blood.error.CoreError } {
+    if y_star.len() != wm.dim {
+        fail .DimensionMismatch { expected: wm.dim, actual: y_star.len() }
+    }
+    let h_res = wm.sinkhorn.project(wm.h_res_fast_logits)?
+    let next = h_res.matmul(wm.state)?
+    for s in 0..wm.num_streams {
+        let coeff = wm.h_post_fast[s]
+        for c in 0..wm.dim {
+            next.set(s, c, next.get(s, c) + coeff * y_star[c])
+        }
+    }
+    wm.state = next
+}
+
+pub fn MhcWorkingMemory.seed_loop_state(wm: MhcWorkingMemory, x_hat: Vec<f64>) -> consider_blood.math.DenseMatrix {
+    let seeded = wm.state.duplicate()
+    if seeded.frobenius_norm() <= consider_blood.math.EPS {
+        for s in 0..wm.num_streams {
+            for c in 0..wm.dim {
+                seeded.set(s, c, x_hat[c])
+            }
+        }
+    } else {
+        for s in 0..wm.num_streams {
+            let coeff = wm.h_post_loop[s]
+            for c in 0..wm.dim {
+                seeded.set(s, c, seeded.get(s, c) + coeff * x_hat[c])
+            }
+        }
+    }
+    seeded
+}
+
+pub fn MhcWorkingMemory.project_query(wm: MhcWorkingMemory, x_streams: consider_blood.math.DenseMatrix) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    let mixed = x_streams.matvec_transpose(wm.h_pre_loop)?
+    consider_blood.math.normalize_unit(mixed)
+}
+
+pub fn MhcWorkingMemory.step_streams(
+    wm: MhcWorkingMemory,
+    h_res: consider_blood.math.DenseMatrix,
+    x_prev: consider_blood.math.DenseMatrix,
+    delta: Vec<f64>
+) -> consider_blood.math.DenseMatrix fails { consider_blood.error.CoreError } {
+    let next = h_res.matmul(x_prev)?
+    for s in 0..wm.num_streams {
+        let coeff = wm.h_post_loop[s]
+        for c in 0..wm.dim {
+            next.set(s, c, next.get(s, c) + coeff * delta[c])
+        }
+    }
+    next
+}
+
+pub fn MhcWorkingMemory.mean_stream(wm: MhcWorkingMemory, x_streams: consider_blood.math.DenseMatrix) -> Vec<f64> {
+    let inv_m = 1.0 / wm.num_streams.to_f64()
+    let mean = Vec.filled<f64>(wm.dim, 0.0)
+    for s in 0..wm.num_streams {
+        for c in 0..wm.dim {
+            mean[c] += x_streams.get(s, c) * inv_m
+        }
+    }
+    mean
+}
+
+pub fn MhcWorkingMemory.should_halt(wm: MhcWorkingMemory, x_bar: Vec<f64>) -> (f64, bool) {
+    let z = consider_blood.math.sigmoid(consider_blood.math.dot(wm.w_halt, x_bar) + wm.b_halt)
+    (z, z >= wm.tau_halt)
+}
+
+pub fn MhcWorkingMemory.finalize_rule_loop(mut wm: MhcWorkingMemory, move final_streams: consider_blood.math.DenseMatrix) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    let x_bar = wm.mean_stream(final_streams)
+    let y_star = wm.w_out.matvec(x_bar)?
+    wm.state = final_streams
+    y_star
+}

@@ -1,0 +1,256 @@
+namespace consider_blood.interlock
+
+@derive(Copy, Eq, Show)
+pub enum ActionCategory {
+    Standard
+    Financial
+    Irreversible
+}
+
+pub fn ActionCategory.is_restricted(c: ActionCategory) -> bool {
+    c is .Financial | .Irreversible
+}
+
+pub struct ActionProposal {
+    pub id: str
+    pub payload: Vec<u8>
+    pub embedding: Vec<f64>
+    pub category: ActionCategory
+}
+
+pub fn ActionProposal.duplicate(p: ActionProposal) -> ActionProposal {
+    let pay = Vec.with_capacity<u8>(p.payload.len())
+    for i in 0..p.payload.len() { pay.push(p.payload[i]) }
+    ActionProposal {
+        id: p.id.clone(),
+        payload: pay,
+        embedding: consider_blood.math.clone_vec(p.embedding),
+        category: p.category,
+    }
+}
+
+@derive(Copy)
+pub struct RiskVector {
+    pub financial: f64
+    pub physical: f64
+    pub moral: f64
+}
+
+pub fn RiskVector.max_risk(r: RiskVector) -> f64 {
+    let m1 = if r.financial > r.physical { r.financial } else { r.physical }
+    if m1 > r.moral { m1 } else { r.moral }
+}
+
+pub struct ApprovalRequest {
+    pub action_id: str
+    pub nonce: [u8; 32]
+    pub risk: RiskVector
+}
+
+pub enum InterlockError {
+    ApprovalRequired { request: ApprovalRequest }
+    UnknownOrConsumedNonce
+    PayloadMismatch
+    InvalidDigest
+    Core { err: consider_blood.error.CoreError }
+}
+
+/// Linear capability token proving an action passed deterministic risk gating and/or
+/// single-use `BLAKE3(payload || nonce)` user confirmation.
+///
+/// Because `ApprovedAction` is a `linear struct` with `priv` fields sealed to
+/// `consider_blood.interlock`, it cannot be forged outside this module and MUST be
+/// explicitly consumed via `ApprovedAction.consume(move action)`.
+pub linear struct ApprovedAction {
+    priv proposal: ActionProposal
+    priv risk: RiskVector
+    priv approval_digest: Option<[u8; 32]>
+}
+
+pub fn ApprovedAction.proposal_id(a: ApprovedAction) -> str { a.proposal.id.clone() }
+pub fn ApprovedAction.risk(a: ApprovedAction) -> RiskVector { a.risk }
+pub fn ApprovedAction.has_digest(a: ApprovedAction) -> bool { a.approval_digest.is_some() }
+
+/// Consumes the linear `ApprovedAction` token, returning its authorized `ActionProposal`.
+pub fn ApprovedAction.consume(move a: ApprovedAction) -> ActionProposal {
+    let ApprovedAction { proposal, .. } = a
+    proposal
+}
+
+/// Computes canonical cryptographic approval digest `BLAKE3(payload || nonce)` via `std.hash.Blake3`.
+pub fn compute_approval_digest(payload: [u8], nonce: [u8; 32]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(payload)
+    h.update(nonce)
+    h.finish()
+}
+
+priv struct PendingChallenge {
+    nonce: [u8; 32]
+    action_id: str
+    payload_hash: [u8; 32]
+    risk: RiskVector
+}
+
+/// Deterministic cryptographic action interlock `E(A_t)` with single-use nonces.
+pub struct ApprovalInterlock {
+    priv dim: u64
+    priv w_risk: consider_blood.math.DenseMatrix
+    priv b_risk: [f64; 3]
+    priv tau_approval: f64
+    priv constitution_temp: f64
+    priv nonce_counter: u64
+    priv pending: Vec<PendingChallenge>
+}
+
+pub fn ApprovalInterlock.new(
+    dim: u64,
+    move w_risk: consider_blood.math.DenseMatrix,
+    b_risk: [f64; 3],
+    tau_approval: f64
+) -> ApprovalInterlock fails { consider_blood.error.CoreError } {
+    if dim == 0 {
+        fail .InvalidConfig { msg: "ApprovalInterlock dim must be > 0" }
+    }
+    if w_risk.rows != 3 || w_risk.cols != 2 * dim {
+        fail .DimensionMismatch { expected: 2 * dim, actual: w_risk.cols }
+    }
+    if tau_approval < 0.0 || tau_approval > 1.0 {
+        fail .InvalidConfig { msg: "tau_approval must be in [0, 1]" }
+    }
+    ApprovalInterlock {
+        dim,
+        w_risk,
+        b_risk,
+        tau_approval,
+        constitution_temp: 0.1,
+        nonce_counter: 0,
+        pending: [],
+    }
+}
+
+pub fn ApprovalInterlock.default_for_dim(dim: u64, tau_approval: f64) -> ApprovalInterlock fails { consider_blood.error.CoreError } {
+    let w = consider_blood.math.DenseMatrix.zeros(3, 2 * dim)
+    for j in 0..dim {
+        w.set(j % 3, dim + j, 4.0)
+    }
+    ApprovalInterlock.new(dim, move w, [-2.0, -2.0, -2.0], tau_approval)?
+}
+
+pub fn ApprovalInterlock.evaluate_risk(
+    lock: ApprovalInterlock,
+    proposal: ActionProposal,
+    constitution: consider_blood.constitution.ConstitutionalCore
+) -> RiskVector fails { consider_blood.error.CoreError } {
+    if proposal.embedding.len() != lock.dim {
+        fail .DimensionMismatch { expected: lock.dim, actual: proposal.embedding.len() }
+    }
+    let m_const = constitution.project_action_embedding(proposal.embedding, lock.constitution_temp)?
+    let concat = Vec.with_capacity<f64>(2 * lock.dim)
+    for j in 0..lock.dim { concat.push(proposal.embedding[j]) }
+    for j in 0..lock.dim { concat.push(m_const[j]) }
+
+    let logits = lock.w_risk.matvec(concat)?
+    RiskVector {
+        financial: consider_blood.math.sigmoid(logits[0] + lock.b_risk[0]),
+        physical: consider_blood.math.sigmoid(logits[1] + lock.b_risk[1]),
+        moral: consider_blood.math.sigmoid(logits[2] + lock.b_risk[2]),
+    }
+}
+
+/// Evaluates whether an action may proceed automatically or must be locked behind a
+/// single-use `BLAKE3(payload || nonce)` challenge.
+pub fn ApprovalInterlock.evaluate(
+    mut lock: ApprovalInterlock,
+    move proposal: ActionProposal,
+    constitution: consider_blood.constitution.ConstitutionalCore
+) -> ApprovedAction fails { InterlockError } {
+    let risk = lock.evaluate_risk(proposal, constitution) catch { e => fail .Core { err: e } }
+    let over_risk = risk.max_risk() >= lock.tau_approval
+    let restricted = proposal.category.is_restricted()
+
+    if !over_risk && !restricted {
+        return ApprovedAction {
+            proposal,
+            risk,
+            approval_digest: .None,
+        }
+    }
+
+    let nonce = lock.issue_nonce(proposal)
+    let payload_hash = std.hash.blake3(proposal.payload)
+    let action_id = proposal.id.clone()
+    lock.pending.push(PendingChallenge {
+        nonce,
+        action_id: action_id.clone(),
+        payload_hash,
+        risk,
+    })
+
+    fail .ApprovalRequired {
+        request: ApprovalRequest { action_id, nonce, risk }
+    }
+}
+
+/// Unlocks a pending action ONLY if `user_digest == BLAKE3(proposal.payload || nonce)`
+/// for an active, unconsumed `nonce` bound to the exact `proposal`.
+pub fn ApprovalInterlock.approve_with_digest(
+    mut lock: ApprovalInterlock,
+    move proposal: ActionProposal,
+    nonce: [u8; 32],
+    user_digest: [u8; 32],
+    _constitution: consider_blood.constitution.ConstitutionalCore
+) -> ApprovedAction fails { InterlockError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..lock.pending.len() {
+        if std.crypto.ct_eq(lock.pending[i].nonce, nonce) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { fail .UnknownOrConsumedNonce }
+
+    let payload_hash = std.hash.blake3(proposal.payload)
+    if lock.pending[idx].action_id != proposal.id || !std.crypto.ct_eq(lock.pending[idx].payload_hash, payload_hash) {
+        fail .PayloadMismatch
+    }
+
+    let expected = compute_approval_digest(proposal.payload, nonce)
+    if !std.crypto.ct_eq(expected, user_digest) {
+        fail .InvalidDigest
+    }
+
+    // Consume single-use nonce (remove from pending list).
+    let risk = lock.pending[idx].risk
+    let new_pending = Vec.with_capacity<PendingChallenge>(lock.pending.len() - 1)
+    for i in 0..lock.pending.len() {
+        if i != idx {
+            let p = lock.pending[i]
+            new_pending.push(PendingChallenge {
+                nonce: p.nonce,
+                action_id: p.action_id.clone(),
+                payload_hash: p.payload_hash,
+                risk: p.risk,
+            })
+        }
+    }
+    lock.pending = new_pending
+
+    ApprovedAction {
+        proposal,
+        risk,
+        approval_digest: .Some(expected),
+    }
+}
+
+priv fn ApprovalInterlock.issue_nonce(mut lock: ApprovalInterlock, proposal: ActionProposal) -> [u8; 32] {
+    lock.nonce_counter += 1
+    let h = std.hash.Blake3.new()
+    h.update("consider-blood::approval-nonce::v1")
+    let ctr = Vec.new<u8>()
+    ctr.push_u64_le(lock.nonce_counter)
+    h.update(ctr)
+    h.update(proposal.id)
+    h.update(proposal.payload)
+    h.finish()
+}

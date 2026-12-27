@@ -1,0 +1,440 @@
+namespace consider_blood.cell
+
+pub struct SensoryInput {
+    pub vision: Option<Vec<f64>>
+    pub audio: Option<Vec<f64>>
+    pub text: Option<Vec<f64>>
+    pub user_speaking: f64
+    pub clause_completion: f64
+    pub backchannel_cue: f64
+}
+
+pub fn SensoryInput.from_text(move text: Vec<f64>) -> SensoryInput {
+    SensoryInput {
+        vision: .None,
+        audio: .None,
+        text: .Some(text),
+        user_speaking: 0.0,
+        clause_completion: 1.0,
+        backchannel_cue: 0.0,
+    }
+}
+
+pub struct MultimodalFusion {
+    priv dim: u64
+    priv w_vision: consider_blood.math.DenseMatrix
+    priv w_audio: consider_blood.math.DenseMatrix
+    priv w_text: consider_blood.math.DenseMatrix
+    priv w_self: consider_blood.math.DenseMatrix
+}
+
+pub fn MultimodalFusion.identity(dim: u64, self_trace_weight: f64) -> MultimodalFusion {
+    let w_self = consider_blood.math.DenseMatrix.zeros(dim, dim)
+    for i in 0..dim {
+        w_self.set(i, i, self_trace_weight)
+    }
+    MultimodalFusion {
+        dim,
+        w_vision: consider_blood.math.DenseMatrix.identity(dim),
+        w_audio: consider_blood.math.DenseMatrix.identity(dim),
+        w_text: consider_blood.math.DenseMatrix.identity(dim),
+        w_self,
+    }
+}
+
+pub fn MultimodalFusion.fuse(f: MultimodalFusion, input: SensoryInput, prev_self_trace: Vec<f64>) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    if prev_self_trace.len() != f.dim {
+        fail .DimensionMismatch { expected: f.dim, actual: prev_self_trace.len() }
+    }
+    let sum = Vec.filled<f64>(f.dim, 0.0)
+    if input.vision is .Some(v) {
+        let pv = f.w_vision.matvec(v)?
+        for i in 0..f.dim { sum[i] += pv[i] }
+    }
+    if input.audio is .Some(a) {
+        let pa = f.w_audio.matvec(a)?
+        for i in 0..f.dim { sum[i] += pa[i] }
+    }
+    if input.text is .Some(t) {
+        let pt = f.w_text.matvec(t)?
+        for i in 0..f.dim { sum[i] += pt[i] }
+    }
+    let ps = f.w_self.matvec(prev_self_trace)?
+    for i in 0..f.dim { sum[i] += ps[i] }
+
+    let normed = consider_blood.math.rms_norm(sum)
+    consider_blood.math.normalize_with_eps(normed)
+}
+
+@derive(Copy)
+pub struct PromotionConfig {
+    pub lambda_1: f64 = 1.0
+    pub lambda_2: f64 = 0.4
+    pub lambda_3: f64 = 0.25
+    pub tau_write: f64 = 0.65
+}
+
+pub fn PromotionConfig.default_config() -> PromotionConfig {
+    PromotionConfig {}
+}
+
+pub struct CognitiveConfig {
+    pub dim: u64
+    pub num_heads: u64
+    pub clock_period_ms: u64 = 80
+    pub self_trace_weight: f64 = 0.0
+    pub hebbian_decay_mu: f64 = 0.02
+    pub hebbian_lr_eta: f64 = 0.2
+    pub hebbian_prune_threshold: f64 = 1e-6
+    pub familiarity_gamma_c: f64 = 0.6
+    pub circuit_breaker_gamma_stop: f64 = 0.5
+    pub episodic: consider_blood.episodic.EpisodicConfig
+    pub cms: consider_blood.cms.CmsConfig
+    pub arbitrator: consider_blood.arbitrator.ReliabilityArbitrator
+    pub mhc: consider_blood.arbitrator.MhcConfig
+    pub duplex: consider_blood.duplex.DuplexConfig
+    pub promotion: PromotionConfig
+    pub interlock_tau_approval: f64 = 0.6
+}
+
+pub fn CognitiveConfig.default_with_dims(dim: u64, num_heads: u64) -> CognitiveConfig {
+    CognitiveConfig {
+        dim,
+        num_heads,
+        episodic: consider_blood.episodic.EpisodicConfig.default_config(),
+        cms: consider_blood.cms.CmsConfig.default_with_heads(num_heads),
+        arbitrator: consider_blood.arbitrator.ReliabilityArbitrator.default_config(),
+        mhc: consider_blood.arbitrator.MhcConfig.default_config(),
+        duplex: consider_blood.duplex.DuplexConfig.default_config(),
+        promotion: PromotionConfig.default_config(),
+    }
+}
+
+@derive(Copy)
+pub struct PromotionEvent {
+    pub slot_index: u64
+    pub consolidated_victim: bool
+    pub victim_old_durability: f64
+    pub consolidation_cms_delta: f64
+}
+
+pub struct StepOutput {
+    pub tick: u64
+    pub x_hat: Vec<f64>
+    pub anokhin_surprise: f64
+    pub fast_confidence: f64
+    pub mode: consider_blood.arbitrator.ComputeMode
+    pub rule_steps_executed: u64
+    pub y_star: Vec<f64>
+    pub read_output: consider_blood.memory.MemoryReadOutput
+    pub circuit_breaker: consider_blood.circuit_breaker.CircuitBreakerOutput
+    pub duplex: consider_blood.duplex.DuplexDecision
+    pub familiarity_nu: Option<f64>
+    pub write_score_psi: Option<f64>
+    pub promotion: Option<PromotionEvent>
+}
+
+/// Complete 6-stage hybrid cognitive memory & full-duplex agent cell (`F_system`).
+pub struct CognitiveCell {
+    priv dim: u64
+    priv promotion_cfg: PromotionConfig
+    priv constitution: consider_blood.constitution.ConstitutionalCore
+    pub memory: consider_blood.memory.LiveMemoryState
+    priv circuit_breaker: consider_blood.circuit_breaker.CircuitBreaker
+    priv arbitrator: consider_blood.arbitrator.ReliabilityArbitrator
+    priv working_memory: consider_blood.arbitrator.MhcWorkingMemory
+    priv duplex_gate: consider_blood.duplex.DuplexGate
+    pub interlock: consider_blood.interlock.ApprovalInterlock
+    priv fusion: MultimodalFusion
+    priv w_expect: consider_blood.math.DenseMatrix
+    priv prev_expectation: Vec<f64>
+    priv prev_self_trace: Vec<f64>
+    priv tick: u64
+}
+
+pub fn CognitiveCell.new(
+    move config: CognitiveConfig,
+    move constitution: consider_blood.constitution.ConstitutionalCore,
+    move engram_opt: Option<consider_blood.engram.StaticEngramStore>,
+    move interlock_opt: Option<consider_blood.interlock.ApprovalInterlock>
+) -> CognitiveCell fails { consider_blood.error.CoreError } {
+    let dim = config.dim
+    if constitution.dim() != dim {
+        fail .DimensionMismatch { expected: dim, actual: constitution.dim() }
+    }
+
+    let ep_cap = config.episodic.capacity
+    let engram = match engram_opt {
+        .Some(store) => store,
+        .None => consider_blood.engram.StaticEngramBuilder.new(dim, 4, 6, 42)?.build(),
+    }
+    let episodic = consider_blood.episodic.EpisodicMemory.new(dim, move config.episodic)?
+    let cms = consider_blood.cms.CmsIntuitionMatrix.new(dim, config.cms)?
+    let hebbian = consider_blood.hebbian.CsrSparseGraph.new(
+        ep_cap,
+        config.hebbian_decay_mu,
+        config.hebbian_lr_eta,
+        config.hebbian_prune_threshold
+    )?
+    let familiarity = consider_blood.familiarity.FamiliarityTracker.new(dim, config.num_heads, config.familiarity_gamma_c)?
+    let memory = consider_blood.memory.LiveMemoryState.new(move engram, move episodic, move cms, move hebbian, move familiarity)?
+
+    let v_stop = Vec.filled<f64>(dim, 0.0)
+    v_stop[dim - 1] = 1.0
+    let circuit_breaker = consider_blood.circuit_breaker.CircuitBreaker.new(v_stop, config.circuit_breaker_gamma_stop)?
+    let working_memory = consider_blood.arbitrator.MhcWorkingMemory.new(dim, config.mhc)?
+    let duplex_gate = consider_blood.duplex.DuplexGate.new(move config.duplex)?
+    let interlock = match interlock_opt {
+        .Some(lock) => lock,
+        .None => consider_blood.interlock.ApprovalInterlock.default_for_dim(dim, config.interlock_tau_approval)?,
+    }
+    let fusion = MultimodalFusion.identity(dim, config.self_trace_weight)
+    let arbitrator = config.arbitrator
+    let promotion_cfg = config.promotion
+
+    CognitiveCell {
+        dim,
+        promotion_cfg,
+        constitution,
+        memory,
+        circuit_breaker,
+        arbitrator,
+        working_memory,
+        duplex_gate,
+        interlock,
+        fusion,
+        w_expect: consider_blood.math.DenseMatrix.identity(dim),
+        prev_expectation: Vec.filled<f64>(dim, 0.0),
+        prev_self_trace: Vec.filled<f64>(dim, 0.0),
+        tick: 0,
+    }
+}
+
+pub fn CognitiveCell.constitution(c: CognitiveCell) -> view consider_blood.constitution.ConstitutionalCore from { c } {
+    c.constitution
+}
+
+pub fn CognitiveCell.tick(c: CognitiveCell) -> u64 { c.tick }
+
+pub fn CognitiveCell.evaluate_action(
+    mut cell: CognitiveCell,
+    move proposal: consider_blood.interlock.ActionProposal
+) -> consider_blood.interlock.ApprovedAction fails { consider_blood.interlock.InterlockError } {
+    cell.interlock.evaluate(move proposal, cell.constitution)?
+}
+
+pub fn CognitiveCell.approve_action(
+    mut cell: CognitiveCell,
+    move proposal: consider_blood.interlock.ActionProposal,
+    nonce: [u8; 32],
+    user_digest: [u8; 32]
+) -> consider_blood.interlock.ApprovedAction fails { consider_blood.interlock.InterlockError } {
+    cell.interlock.approve_with_digest(move proposal, nonce, user_digest, cell.constitution)?
+}
+
+/// Executes Stages 1–6 synchronously for one 80 ms cognitive tick.
+pub fn CognitiveCell.step_sync<R: consider_blood.arbitrator.RuleOperator>(
+    mut cell: CognitiveCell,
+    input: SensoryInput,
+    reward: f64,
+    mut rule_op: R
+) -> StepOutput fails { consider_blood.error.CoreError } {
+    cell.step_internal(input, reward, mut rule_op, false)?
+}
+
+/// Executes Stages 1–6 with a pure boolean cancellation flag (runs in both VM and native engines).
+pub fn CognitiveCell.step_with_cancel_flag<R: consider_blood.arbitrator.RuleOperator>(
+    mut cell: CognitiveCell,
+    input: SensoryInput,
+    reward: f64,
+    mut rule_op: R,
+    cancelled: bool
+) -> StepOutput fails { consider_blood.error.CoreError } {
+    cell.step_internal(input, reward, mut rule_op, cancelled)?
+}
+
+/// Executes Stages 1–6 with cooperative cancellation via Blood's `std.tasks.CancelSource`.
+pub fn CognitiveCell.step_cancellable<R: consider_blood.arbitrator.RuleOperator>(
+    mut cell: CognitiveCell,
+    input: SensoryInput,
+    reward: f64,
+    mut rule_op: R,
+    cancel: std.tasks.CancelSource
+) -> StepOutput fails { consider_blood.error.CoreError } {
+    cell.step_internal(input, reward, mut rule_op, cancel.is_cancelled())?
+}
+
+priv fn CognitiveCell.step_internal<R: consider_blood.arbitrator.RuleOperator>(
+    mut cell: CognitiveCell,
+    input: SensoryInput,
+    reward: f64,
+    mut rule_op: R,
+    cancelled: bool
+) -> StepOutput fails { consider_blood.error.CoreError } {
+    let current_tick = cell.tick
+
+    // Stage 1: Multimodal fusion + Anokhin surprise
+    let x_hat = cell.fusion.fuse(input, cell.prev_self_trace)?
+    let anokhin_surprise = std.f64.clamp(consider_blood.math.l2_distance(x_hat, cell.prev_expectation), 0.0, 2.0)
+
+    // Stage 2 + Stage 3: 4-channel memory read + Circuit Breaker
+    let read_0 = cell.memory.read_four_channels(x_hat, cell.constitution, anokhin_surprise)?
+    let cb_0 = cell.circuit_breaker.apply(
+        read_0.r_raw,
+        read_0.episodic.a_all,
+        read_0.episodic.entropy_norm,
+        cell.constitution,
+        cell.memory.episodic
+    )?
+
+    // Stage 4: KAIST reliability arbitrator
+    let (fast_confidence, mode) = cell.arbitrator.decide(
+        read_0.episodic.max_similarity,
+        read_0.gates[0],
+        read_0.episodic.entropy_norm,
+        cb_0.veto_intensity
+    )
+
+    let y_star = Vec.new<f64>()
+    let a_bar_ep = Vec.new<f64>()
+    let rule_steps_executed: u64 = 0
+
+    match mode {
+        .FastPath => {
+            y_star = consider_blood.math.clone_vec(cb_0.output)
+            cell.working_memory.apply_fast_update(y_star)?
+            a_bar_ep = consider_blood.math.clone_vec(read_0.episodic.a_ep)
+            rule_steps_executed = 0
+        }
+        .RuleLoop => {
+            let h_res = cell.working_memory.rule_h_res()?
+            let x_streams = cell.working_memory.seed_loop_state(x_hat)
+            let cap = cell.memory.episodic.capacity()
+            let a_ep_sum = Vec.filled<f64>(cap, 0.0)
+            let steps_run: u64 = 0
+            let l_max = cell.working_memory.l_max()
+
+            for step in 1..=l_max {
+                if cancelled {
+                    fail .Cancelled { step }
+                }
+                let q_s = cell.working_memory.project_query(x_streams)?
+                let read_s = cell.memory.read_four_channels(q_s, cell.constitution, anokhin_surprise)?
+                let cb_s = cell.circuit_breaker.apply(
+                    read_s.r_raw,
+                    read_s.episodic.a_all,
+                    read_s.episodic.entropy_norm,
+                    cell.constitution,
+                    cell.memory.episodic
+                )?
+                let delta = rule_op.apply(q_s, cb_s.output, step)?
+                x_streams = cell.working_memory.step_streams(h_res, x_streams, delta)?
+
+                for i in 0..cap {
+                    a_ep_sum[i] += read_s.episodic.a_ep[i]
+                }
+                steps_run = step
+
+                let x_bar = cell.working_memory.mean_stream(x_streams)
+                let (_, halt) = cell.working_memory.should_halt(x_bar)
+                if halt || step == l_max {
+                    break
+                }
+            }
+
+            y_star = cell.working_memory.finalize_rule_loop(move x_streams)?
+            let inv_s = 1.0 / (if steps_run > 0 { steps_run } else { 1 }).to_f64()
+            a_bar_ep = Vec.with_capacity<f64>(cap)
+            for i in 0..cap {
+                a_bar_ep.push(a_ep_sum[i] * inv_s)
+            }
+            rule_steps_executed = steps_run
+        }
+    }
+
+    // Stage 4 tail: Anokhin next expectation template
+    let next_exp_raw = cell.w_expect.matvec(y_star)?
+    let next_expectation = consider_blood.math.normalize_with_eps(next_exp_raw)
+
+    // Stage 5: Full-duplex communication gate
+    let novelty_delta = consider_blood.math.l2_distance(y_star, read_0.r_2)
+    let duplex = cell.duplex_gate.decide(consider_blood.duplex.DuplexSignals {
+        veto_intensity: cb_0.veto_intensity,
+        anokhin_surprise,
+        novelty_delta,
+        user_speaking: input.user_speaking,
+        clause_completion: input.clause_completion,
+        backchannel_cue: input.backchannel_cue,
+    })
+
+    // Stage 6.1: MIRAS-YAAD (Huber) + RWKV-7 CMS update
+    let _ = cell.memory.cms.update_all(x_hat, x_hat, y_star)?
+
+    // Stage 6.2: Saturating Hebbian graph update (episodic only)
+    cell.memory.hebbian.update_hebbian(a_bar_ep)?
+
+    // Stage 6.3: Repetition-based promotion & neighbor-enriched consolidation (mod_t = 1)
+    let familiarity_nu: Option<f64> = .None
+    let write_score_psi: Option<f64> = .None
+    let promotion: Option<PromotionEvent> = .None
+
+    if mode is .RuleLoop {
+        let nu = cell.memory.familiarity.observe(x_hat)?
+        let p = cell.promotion_cfg
+        let psi = p.lambda_1 * nu + p.lambda_2 * std.f64.abs(reward) + p.lambda_3 * std.f64.tanh(novelty_delta)
+        familiarity_nu = .Some(nu)
+        write_score_psi = .Some(psi)
+
+        if psi >= p.tau_write {
+            let victim = cell.memory.episodic.select_victim(cell.memory.hebbian, current_tick)
+            let cms_delta = 0.0
+            if victim.was_occupied {
+                let enriched_v = cell.memory.episodic.neighbor_enriched_value(victim.index, cell.memory.hebbian)
+                let metrics = cell.memory.cms.consolidate_into_slowest(victim.old_key, enriched_v)?
+                for i in 0..metrics.len() {
+                    cms_delta += metrics[i].innovation_frobenius_norm
+                }
+            }
+            cell.memory.episodic.write_slot(victim.index, x_hat, y_star, reward, 1.0, current_tick)?
+            cell.memory.hebbian.zero_node(victim.index)
+            promotion = .Some(PromotionEvent {
+                slot_index: victim.index,
+                consolidated_victim: victim.was_occupied,
+                victim_old_durability: victim.old_durability,
+                consolidation_cms_delta: cms_delta,
+            })
+        }
+    }
+
+    // Stage 6.4: Durability & utility updates on episodic slots ONLY (never constitution)
+    let a_ep_upd = consider_blood.math.clone_vec(a_bar_ep)
+    if promotion is .Some(promo) {
+        a_ep_upd[promo.slot_index] = 0.0
+    }
+    cell.memory.episodic.update_durability_and_utility(a_ep_upd, reward, current_tick)?
+
+    // Advance expectation, self-trace, and clock tick
+    cell.prev_expectation = next_expectation
+    if duplex.policy is .Speak | .EmergencyInterrupt {
+        cell.prev_self_trace = consider_blood.math.clone_vec(y_star)
+    } else {
+        cell.prev_self_trace = Vec.filled<f64>(cell.dim, 0.0)
+    }
+    cell.tick += 1
+
+    StepOutput {
+        tick: current_tick,
+        x_hat,
+        anokhin_surprise,
+        fast_confidence,
+        mode,
+        rule_steps_executed,
+        y_star,
+        read_output: read_0,
+        circuit_breaker: cb_0,
+        duplex,
+        familiarity_nu,
+        write_score_psi,
+        promotion,
+    }
+}

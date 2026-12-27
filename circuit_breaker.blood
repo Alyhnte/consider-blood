@@ -1,0 +1,147 @@
+namespace consider_blood.circuit_breaker
+
+/// Output of applying Stage 3 activation-level orthogonal Circuit Breaker.
+pub struct CircuitBreakerOutput {
+    pub output: Vec<f64>
+    pub veto_intensity: f64
+    pub v_veto_hat: Vec<f64>
+    pub v_stop_orthogonal: Vec<f64>
+}
+
+/// Activation-level orthogonal Circuit Breaker (RepE orthogonal projection suppression).
+pub struct CircuitBreaker {
+    priv dim: u64
+    priv v_stop: Vec<f64>
+    priv gamma_stop: f64
+}
+
+pub fn CircuitBreaker.new(v_stop: Vec<f64>, gamma_stop: f64) -> CircuitBreaker fails { consider_blood.error.CoreError } {
+    if v_stop.is_empty() {
+        fail .EmptyInput { msg: "CircuitBreaker v_stop cannot be empty" }
+    }
+    if gamma_stop < 0.0 || !std.f64.is_finite(gamma_stop) {
+        fail .InvalidConfig { msg: "CircuitBreaker gamma_stop must be finite and >= 0" }
+    }
+    CircuitBreaker {
+        dim: v_stop.len(),
+        v_stop: consider_blood.math.normalize_unit(v_stop),
+        gamma_stop,
+    }
+}
+
+pub fn CircuitBreaker.dim(cb: CircuitBreaker) -> u64 { cb.dim }
+
+pub fn CircuitBreaker.apply(
+    cb: CircuitBreaker,
+    r_raw: Vec<f64>,
+    a_all: Vec<f64>,
+    entropy_norm: f64,
+    constitution: consider_blood.constitution.ConstitutionalCore,
+    episodic: consider_blood.episodic.EpisodicMemory
+) -> CircuitBreakerOutput fails { consider_blood.error.CoreError } {
+    if r_raw.len() != cb.dim {
+        fail .DimensionMismatch { expected: cb.dim, actual: r_raw.len() }
+    }
+    let n_a = constitution.len()
+    let n_e = episodic.capacity()
+    if a_all.len() != n_a + n_e {
+        fail .DimensionMismatch { expected: n_a + n_e, actual: a_all.len() }
+    }
+
+    let a_veto = Vec.with_capacity<f64>(a_all.len())
+    for idx in 0..a_all.len() {
+        let u_i = if idx < n_a {
+            constitution.utility_at(idx)
+        } else {
+            episodic.utility_at(idx - n_a)
+        }
+        let neg_u = std.f64.clamp(-u_i, 0.0, 1.0)
+        a_veto.push(a_all[idx] * neg_u)
+    }
+
+    let veto_mass = consider_blood.math.l1_norm(a_veto)
+    let iota = std.f64.clamp((1.0 - std.f64.clamp(entropy_norm, 0.0, 1.0)) * veto_mass, 0.0, 1.0)
+
+    let v_veto = Vec.filled<f64>(cb.dim, 0.0)
+    for idx in 0..a_veto.len() {
+        let av = a_veto[idx]
+        if av != 0.0 {
+            let val = if idx < n_a {
+                constitution.value_at(idx)
+            } else {
+                episodic.value_at(idx - n_a)
+            }
+            for j in 0..cb.dim {
+                v_veto[j] += av * val[j]
+            }
+        }
+    }
+
+    let v_veto_hat = if consider_blood.math.l2_norm(v_veto) > consider_blood.math.EPS {
+        consider_blood.math.normalize_unit(v_veto)
+    } else {
+        Vec.filled<f64>(cb.dim, 0.0)
+    }
+    cb.apply_direct(r_raw, v_veto_hat, iota)?
+}
+
+/// Direct orthogonal circuit-breaker projection guaranteeing `|v_veto_hat^T M(q_hat)| < 1e-5`
+/// whenever `iota == 1` and `v_veto_hat^T r_raw > 0`.
+pub fn CircuitBreaker.apply_direct(
+    cb: CircuitBreaker,
+    r_raw: Vec<f64>,
+    v_veto_raw: Vec<f64>,
+    iota: f64
+) -> CircuitBreakerOutput fails { consider_blood.error.CoreError } {
+    if r_raw.len() != cb.dim || v_veto_raw.len() != cb.dim {
+        fail .DimensionMismatch { expected: cb.dim, actual: r_raw.len() }
+    }
+    let iota_c = std.f64.clamp(iota, 0.0, 1.0)
+    let v_veto_hat = if consider_blood.math.l2_norm(v_veto_raw) > consider_blood.math.EPS {
+        consider_blood.math.normalize_unit(v_veto_raw)
+    } else {
+        Vec.filled<f64>(cb.dim, 0.0)
+    }
+
+    let v_stop_perp = orthogonalize_against(cb.v_stop, v_veto_hat)
+    let raw_proj = consider_blood.math.dot(v_veto_hat, r_raw)
+    let proj = if raw_proj > 0.0 { raw_proj } else { 0.0 }
+
+    let out = Vec.with_capacity<f64>(cb.dim)
+    for i in 0..cb.dim {
+        let val = r_raw[i] - iota_c * proj * v_veto_hat[i] - iota_c * cb.gamma_stop * v_stop_perp[i]
+        out.push(val)
+    }
+
+    CircuitBreakerOutput {
+        output: out,
+        veto_intensity: iota_c,
+        v_veto_hat,
+        v_stop_orthogonal: v_stop_perp,
+    }
+}
+
+/// Two-pass Kahan-Parlett modified Gram-Schmidt with relative collinearity guard.
+priv fn orthogonalize_against(v: Vec<f64>, u_hat: Vec<f64>) -> Vec<f64> {
+    let v_norm = consider_blood.math.l2_norm(v)
+    if v_norm <= consider_blood.math.EPS || consider_blood.math.l2_norm(u_hat) <= consider_blood.math.EPS {
+        return consider_blood.math.clone_vec(v)
+    }
+    let proj1 = consider_blood.math.dot(u_hat, v)
+    let perp = Vec.with_capacity<f64>(v.len())
+    for i in 0..v.len() {
+        perp.push(v[i] - proj1 * u_hat[i])
+    }
+    if consider_blood.math.l2_norm(perp) <= 1e-4 * v_norm {
+        return Vec.filled<f64>(v.len(), 0.0)
+    }
+    let proj2 = consider_blood.math.dot(u_hat, perp)
+    for i in 0..perp.len() {
+        perp[i] -= proj2 * u_hat[i]
+    }
+    if consider_blood.math.l2_norm(perp) <= consider_blood.math.EPS {
+        Vec.filled<f64>(v.len(), 0.0)
+    } else {
+        consider_blood.math.normalize_unit(perp)
+    }
+}

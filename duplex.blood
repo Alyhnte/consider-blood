@@ -1,0 +1,72 @@
+namespace consider_blood.duplex
+
+@derive(Copy, Eq, Show)
+pub enum DuplexPolicy {
+    EmergencyInterrupt
+    Speak
+    ListenBackchannel
+    SilentObserve
+}
+
+@derive(Copy)
+pub struct DuplexSignals {
+    pub veto_intensity: f64
+    pub anokhin_surprise: f64
+    pub novelty_delta: f64
+    pub user_speaking: f64
+    pub clause_completion: f64
+    pub backchannel_cue: f64
+}
+
+@derive(Copy)
+pub struct DuplexDecision {
+    pub policy: DuplexPolicy
+    pub urgency: f64
+}
+
+pub struct DuplexConfig {
+    pub w_1: f64 = 6.0
+    pub w_2: f64 = 1.5
+    pub w_3: f64 = 0.8
+    pub w_4: f64 = 3.5
+    pub b_u: f64 = -1.0
+    pub tau_emergency: f64 = 0.75
+    pub tau_shock: f64 = 1.4
+    pub tau_speak: f64 = 0.55
+    pub tau_silence: f64 = 0.5
+    pub tau_backchannel: f64 = 0.6
+}
+
+pub fn DuplexConfig.default_config() -> DuplexConfig {
+    DuplexConfig {}
+}
+
+/// Full-duplex 80 ms communication gate enforcing `w_1 > w_4` at construction.
+pub struct DuplexGate {
+    priv config: DuplexConfig
+}
+
+pub fn DuplexGate.new(move config: DuplexConfig) -> DuplexGate fails { consider_blood.error.CoreError } {
+    if !(config.w_1 > config.w_4) {
+        fail .InvalidConfig { msg: "DuplexGate safety invariant requires w_1 > w_4" }
+    }
+    DuplexGate { config }
+}
+
+pub fn DuplexGate.decide(g: DuplexGate, s: DuplexSignals) -> DuplexDecision {
+    let active_clause_hold = s.user_speaking * (1.0 - s.clause_completion)
+    let logit = g.config.w_1 * s.veto_intensity + g.config.w_2 * s.anokhin_surprise + g.config.w_3 * s.novelty_delta - g.config.w_4 * active_clause_hold + g.config.b_u
+    let urgency = consider_blood.math.sigmoid(logit)
+
+    let policy = if s.veto_intensity >= g.config.tau_emergency || (s.anokhin_surprise >= g.config.tau_shock && urgency >= g.config.tau_emergency) {
+        DuplexPolicy.EmergencyInterrupt
+    } else if active_clause_hold < g.config.tau_silence && urgency >= g.config.tau_speak {
+        DuplexPolicy.Speak
+    } else if s.user_speaking >= g.config.tau_silence && s.backchannel_cue >= g.config.tau_backchannel {
+        DuplexPolicy.ListenBackchannel
+    } else {
+        DuplexPolicy.SilentObserve
+    }
+
+    DuplexDecision { policy, urgency }
+}

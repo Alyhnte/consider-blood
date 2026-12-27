@@ -1,0 +1,6 @@
+namespace consider_blood
+
+/// Returns the version string of the `consider-blood` hybrid cognitive core.
+pub fn version() -> str {
+    "0.1.0"
+}

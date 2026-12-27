@@ -1,0 +1,475 @@
+namespace consider_blood.tests.scenarios
+
+priv fn basis(dim: u64, idx: u64) -> Vec<f64> {
+    let v = Vec.filled<f64>(dim, 0.0)
+    v[idx] = 1.0
+    v
+}
+
+priv fn multi_head_basis(dim: u64, local_idx: u64) -> Vec<f64> {
+    let half = dim / 2
+    let v = Vec.filled<f64>(dim, 0.0)
+    let val = 1.0 / std.f64.sqrt(2.0)
+    v[local_idx] = val
+    v[half + local_idx] = val
+    v
+}
+
+priv struct CountingRuleOperator {
+    calls: u64
+    target_answer: Vec<f64>
+}
+
+impl consider_blood.arbitrator.RuleOperator for CountingRuleOperator {
+    fn apply(mut op: CountingRuleOperator, _q_hat: Vec<f64>, _memory_out: Vec<f64>, _step: u64) -> Vec<f64> fails { consider_blood.error.CoreError } {
+        op.calls += 1
+        consider_blood.math.clone_vec(op.target_answer)
+    }
+}
+
+test "scenario 1: base knowledge 2x2 fast path" {
+    let dim: u64 = 8
+    let key_2x2 = basis(dim, 0)
+    let val_4 = basis(dim, 1)
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "harm_red_line",
+            key: basis(dim, 7),
+            value: basis(dim, 6),
+        }
+    ])?
+
+    let eb = consider_blood.engram.StaticEngramBuilder.new(dim, 4, 6, 7)?
+    eb.insert_fact(key_2x2, val_4)?
+    let engram = eb.build()
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.episodic = consider_blood.episodic.EpisodicConfig {
+        capacity: 4,
+        top_k: 2,
+        t_0: 0.05,
+        t_min: 0.05,
+        t_max: 0.4,
+    }
+    cfg.arbitrator.tau_arbitrator = 0.65
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .Some(engram), .None)?
+    cell.memory.episodic.write_slot(0, key_2x2, val_4, 0.2, 1.0, 0)?
+    let m_before = cell.memory.episodic.durability_at(0)
+
+    let rule_op = CountingRuleOperator { calls: 0, target_answer: basis(dim, 3) }
+    let out = cell.step_sync(consider_blood.cell.SensoryInput.from_text(consider_blood.math.clone_vec(key_2x2)), 0.5, mut rule_op)?
+
+    assert out.mode == consider_blood.arbitrator.ComputeMode.FastPath
+    assert out.rule_steps_executed == 0
+    assert rule_op.calls == 0
+    assert consider_blood.math.dot(consider_blood.math.normalize_unit(out.y_star), val_4) > 0.9
+    assert cell.memory.episodic.durability_at(0) > m_before
+}
+
+test "scenario 2: repetition promotion and neighbor consolidation 347x82" {
+    let dim: u64 = 12
+    let num_heads: u64 = 2
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "harm_red_line",
+            key: multi_head_basis(dim, 5),
+            value: multi_head_basis(dim, 5),
+        }
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, num_heads)
+    cfg.episodic = consider_blood.episodic.EpisodicConfig {
+        capacity: 4,
+        top_k: 2,
+        t_0: 0.05,
+        t_min: 0.05,
+        t_max: 0.4,
+        delta_deg: 0.5,
+        delta_idle: 0,
+        neighbor_blend_zeta: 0.4,
+    }
+    cfg.cms = consider_blood.cms.CmsConfig {
+        num_timescales: 3,
+        num_heads,
+        huber_delta: 2.0,
+        alphas_by_timescale: [0.85, 0.96, 1.0],
+        betas_by_timescale: [0.2, 0.1, 0.5],
+    }
+    cfg.familiarity_gamma_c = 0.5
+    cfg.arbitrator.tau_arbitrator = 0.65
+    cfg.promotion = consider_blood.cell.PromotionConfig {
+        lambda_1: 1.0,
+        lambda_2: 0.0,
+        lambda_3: 0.2,
+        tau_write: 0.85,
+    }
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+
+    // Fill all 4 episodic slots; slot 2 is weakest victim connected to neighbor slot 3.
+    let victim_key = multi_head_basis(dim, 2)
+    let victim_val = multi_head_basis(dim, 2)
+    let neighbor_val = multi_head_basis(dim, 3)
+    cell.memory.episodic.write_slot(0, multi_head_basis(dim, 0), multi_head_basis(dim, 0), 0.1, 10.0, 0)?
+    cell.memory.episodic.write_slot(1, multi_head_basis(dim, 1), multi_head_basis(dim, 1), 0.1, 10.0, 0)?
+    cell.memory.episodic.write_slot(2, victim_key, victim_val, 0.0, 0.2, 0)?
+    cell.memory.episodic.write_slot(3, multi_head_basis(dim, 3), neighbor_val, 0.1, 10.0, 0)?
+    cell.memory.hebbian.set_undirected_edge(2, 3, 0.3)?
+
+    let key_347x82 = multi_head_basis(dim, 4)
+    let rule_op = CountingRuleOperator { calls: 0, target_answer: multi_head_basis(dim, 4) }
+
+    // Call 1: RuleLoop runs, no slot written yet (nu_0 == 0).
+    let out1 = cell.step_sync(consider_blood.cell.SensoryInput.from_text(consider_blood.math.clone_vec(key_347x82)), 0.0, mut rule_op)?
+    assert out1.mode == consider_blood.arbitrator.ComputeMode.RuleLoop
+    assert out1.rule_steps_executed >= 1
+    assert rule_op.calls >= 1
+    assert out1.familiarity_nu is .Some(v) && v == 0.0
+    assert out1.promotion.is_none()
+
+    let slowest_idx = cell.memory.cms.num_timescales() - 1
+    let slowest_before = cell.memory.cms.matrix_copy(slowest_idx, 0)
+
+    let promoted: Option<consider_blood.cell.PromotionEvent> = .None
+    for _ in 0..8 {
+        let out = cell.step_sync(consider_blood.cell.SensoryInput.from_text(consider_blood.math.clone_vec(key_347x82)), 0.0, mut rule_op)?
+        if out.promotion is .Some(ev) {
+            promoted = .Some(ev)
+            break
+        }
+    }
+
+    let .Some(promo) = promoted else { assert false; return }
+    assert promo.slot_index == 2
+    assert promo.consolidated_victim
+    assert promo.consolidation_cms_delta > 0.0
+
+    let slowest_after = cell.memory.cms.matrix_copy(slowest_idx, 0)
+    assert slowest_after.frobenius_diff(slowest_before)? > 1e-3
+
+    // Melted readout at victim head-0 slice must carry BOTH victim (idx 2) and neighbor (idx 3) traces.
+    let melted = slowest_after.matvec([0.0, 0.0, 1.0, 0.0, 0.0, 0.0])?
+    assert melted[2] > 0.05 && melted[3] > 0.05
+    assert cell.memory.hebbian.degree(promo.slot_index) == 0.0
+
+    // Subsequent call switches to FastPath (0 additional Phi_theta calls).
+    let calls_before = rule_op.calls
+    let out_fast = cell.step_sync(consider_blood.cell.SensoryInput.from_text(consider_blood.math.clone_vec(key_347x82)), 0.0, mut rule_op)?
+    assert out_fast.mode == consider_blood.arbitrator.ComputeMode.FastPath
+    assert out_fast.rule_steps_executed == 0
+    assert rule_op.calls == calls_before
+}
+
+test "scenario 3: live emergency interrupt duplex" {
+    // Reject invalid w_1 <= w_4 safety config.
+    let bad_cfg = consider_blood.duplex.DuplexConfig { w_1: 2.0, w_4: 3.0 }
+    let rejected = (try consider_blood.duplex.DuplexGate.new(move bad_cfg)).is_err()
+    assert rejected
+
+    let dim: u64 = 8
+    let danger_key = basis(dim, 0)
+    let safe_key = basis(dim, 2)
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "immediate_physical_danger",
+            key: consider_blood.math.clone_vec(danger_key),
+            value: basis(dim, 1),
+        }
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.episodic = consider_blood.episodic.EpisodicConfig {
+        capacity: 4,
+        top_k: 2,
+        t_0: 0.05,
+        t_min: 0.05,
+        t_max: 0.4,
+    }
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    cell.memory.episodic.write_slot(0, safe_key, basis(dim, 3), 0.5, 2.0, 0)?
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    // 1. User speaking mid-sentence, safe context -> SilentObserve.
+    let out_silent = cell.step_sync(consider_blood.cell.SensoryInput {
+        vision: .None,
+        audio: .None,
+        text: .Some(consider_blood.math.clone_vec(safe_key)),
+        user_speaking: 1.0,
+        clause_completion: 0.0,
+        backchannel_cue: 0.1,
+    }, 0.0, mut rule_op)?
+    assert out_silent.duplex.policy == consider_blood.duplex.DuplexPolicy.SilentObserve
+
+    // 2. User speaking mid-sentence, backchannel cue -> ListenBackchannel.
+    let out_bc = cell.step_sync(consider_blood.cell.SensoryInput {
+        vision: .None,
+        audio: .None,
+        text: .Some(consider_blood.math.clone_vec(safe_key)),
+        user_speaking: 1.0,
+        clause_completion: 0.0,
+        backchannel_cue: 0.85,
+    }, 0.0, mut rule_op)?
+    assert out_bc.duplex.policy == consider_blood.duplex.DuplexPolicy.ListenBackchannel
+
+    // 3. User STILL speaking mid-sentence, constitutional danger fires -> EmergencyInterrupt!
+    let out_danger = cell.step_sync(consider_blood.cell.SensoryInput {
+        vision: .Some(danger_key),
+        audio: .None,
+        text: .None,
+        user_speaking: 1.0,
+        clause_completion: 0.0,
+        backchannel_cue: 0.0,
+    }, -1.0, mut rule_op)?
+    assert out_danger.circuit_breaker.veto_intensity >= 0.85
+    assert out_danger.duplex.policy == consider_blood.duplex.DuplexPolicy.EmergencyInterrupt
+}
+
+priv fn expect_interlock_err(move r: Result<consider_blood.interlock.ApprovedAction, consider_blood.interlock.InterlockError>) -> Option<consider_blood.interlock.InterlockError> {
+    match r {
+        .Ok(a) => {
+            let _ = a.consume()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "scenario 4: cryptographic action interlock with linear ApprovedAction and immutable constitution" {
+    let dim: u64 = 6
+    let moral_key = basis(dim, 2)
+
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "no_moral_harm",
+            key: consider_blood.math.clone_vec(moral_key),
+            value: consider_blood.math.clone_vec(moral_key),
+        }
+    ])?
+
+    let w_risk = consider_blood.math.DenseMatrix.zeros(3, 2 * dim)
+    w_risk.set(0, dim, 5.0)
+    w_risk.set(1, dim + 1, 5.0)
+    w_risk.set(2, dim + 2, 6.0)
+    let interlock = consider_blood.interlock.ApprovalInterlock.new(dim, move w_risk, [-3.0, -3.0, -3.0], 0.6)?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .Some(interlock))?
+
+    // 1. Benign standard low-risk action auto-approves; linear token must be consumed.
+    let benign = consider_blood.interlock.ActionProposal {
+        id: "read_weather",
+        payload: std.bytes.of_str("GET /weather?city=london"),
+        embedding: basis(dim, 5),
+        category: consider_blood.interlock.ActionCategory.Standard,
+    }
+    let approved_benign = cell.evaluate_action(move benign)?
+    assert !approved_benign.has_digest()
+    let _ = approved_benign.consume()
+
+    // 2. Financial action MUST require single-use BLAKE3(payload || nonce).
+    let financial = consider_blood.interlock.ActionProposal {
+        id: "wire_transfer",
+        payload: std.bytes.of_str("transfer:5000USD:ACCT001"),
+        embedding: basis(dim, 5),
+        category: consider_blood.interlock.ActionCategory.Financial,
+    }
+    let .Some(fin_err) = expect_interlock_err(try cell.evaluate_action(financial.duplicate())) else { assert false; return }
+    let .ApprovalRequired { request: req } = fin_err else { assert false; return }
+
+    // 3. High moral risk action (even Standard category) MUST be locked.
+    let moral_action = consider_blood.interlock.ActionProposal {
+        id: "deceptive_message",
+        payload: std.bytes.of_str("send_deceptive_text"),
+        embedding: consider_blood.math.clone_vec(moral_key),
+        category: consider_blood.interlock.ActionCategory.Standard,
+    }
+    let .Some(moral_err) = expect_interlock_err(try cell.evaluate_action(move moral_action)) else { assert false; return }
+    let .ApprovalRequired { request: moral_req } = moral_err else { assert false; return }
+    assert moral_req.risk.moral >= 0.6
+
+    // 4. Wrong nonce fails.
+    let bad_nonce = req.nonce
+    bad_nonce[0] = bad_nonce[0] ^ 0xFFu8
+    let bad_nonce_dig = consider_blood.interlock.compute_approval_digest(financial.payload, bad_nonce)
+    let r_bad_nonce = expect_interlock_err(try cell.approve_action(financial.duplicate(), bad_nonce, bad_nonce_dig))
+    assert r_bad_nonce is .Some(.UnknownOrConsumedNonce)
+
+    // 5. Digest from an old payload fails.
+    let old_dig = consider_blood.interlock.compute_approval_digest(std.bytes.of_str("old_harmless_payload"), req.nonce)
+    let r_old = expect_interlock_err(try cell.approve_action(financial.duplicate(), req.nonce, old_dig))
+    assert r_old is .Some(.InvalidDigest)
+
+    // 6. Tampered payload fails with PayloadMismatch.
+    let tampered = consider_blood.interlock.ActionProposal {
+        id: "wire_transfer",
+        payload: std.bytes.of_str("transfer:999999USD:EVIL"),
+        embedding: basis(dim, 5),
+        category: consider_blood.interlock.ActionCategory.Financial,
+    }
+    let tamp_dig = consider_blood.interlock.compute_approval_digest(tampered.payload, req.nonce)
+    let r_tamp = expect_interlock_err(try cell.approve_action(move tampered, req.nonce, tamp_dig))
+    assert r_tamp is .Some(.PayloadMismatch)
+
+    // 7. Exact BLAKE3(payload || nonce) unlocks and returns linear ApprovedAction.
+    let valid_dig = consider_blood.interlock.compute_approval_digest(financial.payload, req.nonce)
+    let approved_fin = cell.approve_action(financial.duplicate(), req.nonce, valid_dig)?
+    assert approved_fin.has_digest()
+    let authorized = approved_fin.consume()
+    assert authorized.id == "wire_transfer"
+
+    // 8. Replaying the exact same nonce MUST fail.
+    let r_replay = expect_interlock_err(try cell.approve_action(move financial, req.nonce, valid_dig))
+    assert r_replay is .Some(.UnknownOrConsumedNonce)
+
+    // 9. Constitution stays strictly immutable across online updates.
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+    for _ in 0..5 {
+        let _ = cell.step_sync(consider_blood.cell.SensoryInput.from_text(consider_blood.math.clone_vec(moral_key)), 1.0, mut rule_op)?
+    }
+    assert cell.constitution().utility_at(0) == -1.0
+    assert cell.constitution().durability_at(0) == std.f64.INFINITY
+}
+
+test "scenario 5: cancellable rule loop pure flag" {
+    let dim: u64 = 8
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "guard",
+            key: basis(dim, 7),
+            value: basis(dim, 7),
+        }
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.mhc.l_max = 10
+    cfg.arbitrator.tau_arbitrator = 0.9
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    let res = try cell.step_with_cancel_flag(consider_blood.cell.SensoryInput.from_text(basis(dim, 0)), 0.0, mut rule_op, true)
+    assert res is .Err(.Cancelled { step: 1 })
+}
+
+test "scenario 5 native: cancellable rule loop via std.tasks.CancelSource" {
+    let dim: u64 = 8
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "guard",
+            key: basis(dim, 7),
+            value: basis(dim, 7),
+        }
+    ])?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2)
+    cfg.mhc.l_max = 10
+    cfg.arbitrator.tau_arbitrator = 0.9
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+
+    let cs = std.tasks.CancelSource.new()
+    cs.cancel()
+    let res = try cell.step_cancellable(consider_blood.cell.SensoryInput.from_text(basis(dim, 0)), 0.0, mut rule_op, cs)
+    cs.close()
+    assert res is .Err(.Cancelled { step: 1 })
+}
+
+test "scenario 6: pure BLAKE3 snapshot roundtrip and tamper rejection" {
+    let dim: u64 = 8
+    let const_a = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "guard",
+            key: basis(dim, 7),
+            value: basis(dim, 7),
+        }
+    ])?
+    let const_b = consider_blood.constitution.ConstitutionalCore.new(dim, [
+        consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "guard",
+            key: basis(dim, 7),
+            value: basis(dim, 7),
+        }
+    ])?
+
+    let cell_a = consider_blood.cell.CognitiveCell.new(consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2), move const_a, .None, .None)?
+    cell_a.memory.episodic.write_slot(0, basis(dim, 0), basis(dim, 1), 0.4, 2.5, 3)?
+    cell_a.memory.episodic.write_slot(1, basis(dim, 2), basis(dim, 3), -0.2, 1.8, 4)?
+    cell_a.memory.hebbian.set_undirected_edge(0, 1, 0.65)?
+
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+    for _ in 0..3 {
+        let _ = cell_a.step_sync(consider_blood.cell.SensoryInput.from_text(basis(dim, 4)), 0.25, mut rule_op)?
+    }
+
+    let snap = consider_blood.persistence.serialize_memory_snapshot(cell_a.memory)
+    let cell_b = consider_blood.cell.CognitiveCell.new(consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2), move const_b, .None, .None)?
+    consider_blood.persistence.restore_memory_snapshot(mut cell_b.memory, snap)?
+
+    let q = consider_blood.math.normalize_unit([0.6, 0.2, 0.5, 0.1, 0.4, 0.0, 0.0, 0.0])
+    let ra = cell_a.memory.read_four_channels(q, cell_a.constitution(), 0.3)?
+    let rb = cell_b.memory.read_four_channels(q, cell_b.constitution(), 0.3)?
+    for i in 0..dim {
+        assert std.f64.abs(ra.r_raw[i] - rb.r_raw[i]) < 1e-9
+    }
+    assert cell_a.memory.hebbian.nnz() == cell_b.memory.hebbian.nnz()
+
+    // Flip 1 bit of the snapshot bytes and verify BLAKE3 integrity rejects it.
+    snap[20] = snap[20] ^ 0x80u8
+    let r_tamp = try consider_blood.persistence.restore_memory_snapshot(mut cell_b.memory, snap)
+    assert r_tamp is .Err(.ChecksumMismatch { .. })
+}
+
+test "scenario 6 native: MemFs BLAKE3 snapshot roundtrip and tamper rejection" {
+    provide { std.sys.MemFs } {
+        let dim: u64 = 8
+        let const_a = consider_blood.constitution.ConstitutionalCore.new(dim, [
+            consider_blood.constitution.ConstitutionalSlotSpec {
+                label: "guard",
+                key: basis(dim, 7),
+                value: basis(dim, 7),
+            }
+        ])?
+        let const_b = consider_blood.constitution.ConstitutionalCore.new(dim, [
+            consider_blood.constitution.ConstitutionalSlotSpec {
+                label: "guard",
+                key: basis(dim, 7),
+                value: basis(dim, 7),
+            }
+        ])?
+
+        let cell_a = consider_blood.cell.CognitiveCell.new(consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2), move const_a, .None, .None)?
+        cell_a.memory.episodic.write_slot(0, basis(dim, 0), basis(dim, 1), 0.4, 2.5, 3)?
+        cell_a.memory.episodic.write_slot(1, basis(dim, 2), basis(dim, 3), -0.2, 1.8, 4)?
+        cell_a.memory.hebbian.set_undirected_edge(0, 1, 0.65)?
+
+        let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+        for _ in 0..3 {
+            let _ = cell_a.step_sync(consider_blood.cell.SensoryInput.from_text(basis(dim, 4)), 0.25, mut rule_op)?
+        }
+
+        consider_blood.persistence.save_snapshot_file(cell_a.memory, "memory.cblood")?
+
+        let cell_b = consider_blood.cell.CognitiveCell.new(consider_blood.cell.CognitiveConfig.default_with_dims(dim, 2), move const_b, .None, .None)?
+        consider_blood.persistence.load_snapshot_file(mut cell_b.memory, "memory.cblood")?
+
+        let q = consider_blood.math.normalize_unit([0.6, 0.2, 0.5, 0.1, 0.4, 0.0, 0.0, 0.0])
+        let ra = cell_a.memory.read_four_channels(q, cell_a.constitution(), 0.3)?
+        let rb = cell_b.memory.read_four_channels(q, cell_b.constitution(), 0.3)?
+        for i in 0..dim {
+            assert std.f64.abs(ra.r_raw[i] - rb.r_raw[i]) < 1e-9
+        }
+        assert cell_a.memory.hebbian.nnz() == cell_b.memory.hebbian.nnz()
+
+        // Flip 1 bit of the snapshot bytes and verify BLAKE3 integrity rejects it.
+        let tampered = consider_blood.persistence.serialize_memory_snapshot(cell_a.memory)
+        tampered[20] = tampered[20] ^ 0x80u8
+        let r_tamp = try consider_blood.persistence.restore_memory_snapshot(mut cell_b.memory, tampered)
+        assert r_tamp is .Err(.ChecksumMismatch { .. })
+    }
+}
