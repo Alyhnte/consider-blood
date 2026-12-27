@@ -109,3 +109,9 @@ test "phase4 trainable_phi native: analytical SGD convergence and BLAKE3 MemFs c
         assert rejected
     }
 }
+
+test "phase5 demo native: live 3-act 80ms full-duplex CLI demo runs cleanly" {
+    provide { std.sys.Host } {
+        consider_blood.demo.run_demo()?
+    }
+}

@@ -21,8 +21,11 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`):
 blood check
 blood lint
 
-# Run the complete 26/26 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel/TrainablePhi + heavy stress)
+# Run the complete 27/27 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel/TrainablePhi/Demo + heavy stress)
 blood test --all-reaching
+
+# Run the live 3-act 80 ms full-duplex CLI telemetry demo
+blood run
 
 # Run native -O3 heavy scale benchmark (250 ticks, dim=128, H=8, N_e=256, N_a=16)
 blood test --release -k "stress blood heavy native" --slowest 5
@@ -57,6 +60,7 @@ consider-blood/
 ├── interlock.blood         # Linear ApprovedAction & single-use BLAKE3 interlock
 ├── persistence.blood       # BLAKE3-signed snapshots via std.sys.Fs / MemFs
 ├── cell.blood              # Integrated 6-stage CognitiveCell
+├── demo.blood              # Runnable live 3-act 80 ms full-duplex CLI demo (`blood run`)
 ├── invariants_tests.blood  # 5 mathematical invariants + std.Tape property tests
 ├── scenarios_tests.blood   # 4 behavioral scenarios + cancellation + snapshot tests
 ├── phase2_tests.blood      # SIMD, syntax, linear ReadMap mmap & Channel runtime tests
@@ -72,4 +76,5 @@ consider-blood/
 - [x] **Bounded 80 ms Full-Duplex Runtime & Agglutinative Syntax (`std.sync.Channel`):** Stale-backlog dropping `DuplexRuntime` (`runtime.blood`) + Turkish/English syntactic turn-taking estimator (`syntax.blood`).
 - [x] **SIMD Vectorization (`std.simd.f64x4`):** Vectorized dot products and episodic cosine scans (`simd_ops.blood`).
 - [x] **Native Multimodal Encoders, Echo Suppression & Trainable $\Phi_\theta$:** `TextHashEncoder`, `AudioFrameEncoder` + `EchoTracker`, `VisionFrameEncoder` (`perception.blood`), and analytical SGD `TrainableRuleOperator` with `BLAKE3` checkpoints (`trainable_phi.blood`).
+- [x] **Runnable 80 ms Live Telemetry CLI (`demo.blood`):** Single-command `blood run` 3-act full-duplex showcase.
 - [ ] **GPU Compute Shaders (`pkg/gpu`):** Offload large-scale episodic scans, Sinkhorn-Knopp, and CMS updates to GPU compute shaders once Blood's `pkg/gpu` matures.

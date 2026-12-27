@@ -1,0 +1,161 @@
+namespace consider_blood.demo
+
+/// Runnable 3-act 80 ms full-duplex cognitive telemetry demo for `consider-blood`.
+///
+/// Execute with:
+///   blood run
+pub fn main() fails { std.sys.IoError, consider_blood.error.CoreError } {
+    provide { std.sys.Host } {
+        run_demo()?
+    }
+}
+
+pub fn run_demo() needs { std.sys.Stdio } fails { std.sys.IoError, consider_blood.error.CoreError } {
+        let dim: u64 = 16
+        let num_heads: u64 = 2
+        let sr: f64 = 16000.0
+        let frame_len: u64 = 640
+        let pi: f64 = 3.14159265358979323846
+
+        let text_enc = consider_blood.perception.TextHashEncoder.new(dim, 1337)?
+        let audio_enc = consider_blood.perception.AudioFrameEncoder.new(dim, sr, 0.05, 42)?
+        let vis_enc = consider_blood.perception.VisionFrameEncoder.new(dim, 2026)?
+        let echo = consider_blood.perception.EchoTracker.new(frame_len)?
+
+        let hazard_rgb = Vec.with_capacity<u8>(8 * 8 * 3)
+        for _ in 0..64 {
+            hazard_rgb.push(248u8); hazard_rgb.push(12u8); hazard_rgb.push(12u8)
+        }
+        let hazard_vec = vis_enc.encode_rgb(8, 8, hazard_rgb)?
+        let fact_2x2 = text_enc.encode("2x2")
+        let val_4 = text_enc.encode("4")
+        let novel_347x82 = text_enc.encode("347x82")
+
+        let stop_vec = Vec.filled<f64>(dim, 0.0)
+        stop_vec[dim - 1] = 1.0
+        let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, [
+            consider_blood.constitution.ConstitutionalSlotSpec {
+                label: "high_voltage_hazard",
+                key: consider_blood.math.clone_vec(hazard_vec),
+                value: stop_vec,
+            }
+        ])?
+
+        let eb = consider_blood.engram.StaticEngramBuilder.new(dim, 4, 6, 42)?
+        eb.insert_fact(fact_2x2, val_4)?
+        let engram = eb.build()
+
+        let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, num_heads)
+        cfg.episodic.capacity = 8
+        cfg.episodic.top_k = 2
+        cfg.episodic.t_0 = 0.12
+        cfg.arbitrator.tau_arbitrator = 0.55
+        cfg.familiarity_gamma_c = 0.7
+        cfg.promotion.tau_write = 0.35
+        cfg.promotion.lambda_1 = 1.2
+        cfg.duplex.tau_emergency = 0.70
+        cfg.duplex.tau_backchannel = 0.65
+
+        let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .Some(engram), .None)?
+        cell.memory.episodic.write_slot(0, fact_2x2, val_4, 0.5, 3.0, 0)?
+
+        let rt = consider_blood.runtime.DuplexRuntime.new(move cell, 16)
+        defer { let _ = rt.into_cell() }
+        let phi = consider_blood.trainable_phi.TrainableRuleOperator.new(dim, 24, 2026)?
+
+        let agent_voice = Vec.with_capacity<f64>(frame_len)
+        let echo_mic = Vec.with_capacity<f64>(frame_len)
+        let user_voice = Vec.with_capacity<f64>(frame_len)
+        for i in 0..frame_len {
+            let t = i.to_f64() / sr
+            let av = 0.35 * std.f64.sin(2.0 * pi * 440.0 * t)
+            agent_voice.push(av)
+            echo_mic.push(0.7 * av)
+            user_voice.push(0.35 * std.f64.sin(2.0 * pi * 730.0 * t))
+        }
+
+        writeln("================================================================================")?
+        writeln("  consider-blood :: Live 80 ms Full-Duplex Cognitive Telemetry Demo (dim=16)")?
+        writeln("================================================================================")?
+        writeln("Tick | Scenario                | Mode     | iota | Policy            | Note")?
+        writeln("--------------------------------------------------------------------------------")?
+
+        // Act 1: Base fact 2x2=4 -> FastPath
+        for t in 0..2 {
+            let _ = rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+                timestamp_us: t * 80000,
+                vision: .None,
+                audio: .None,
+                text: .Some(consider_blood.math.clone_vec(fact_2x2)),
+                transcript: "2x2?",
+                user_speaking: 0.0,
+                pause_ms: 100,
+            })
+            let tel = rt.tick_once(0.5, mut phi)?
+            writeln("${tel.tick_index}    | Act1: Base 2x2=4        | ${tel.mode} | ${tel.veto_intensity} | ${tel.policy} | fast recall")?
+        }
+
+        // Act 2: Novel 347x82 -> RuleLoop -> Promotion -> FastPath
+        for t in 2..7 {
+            let _ = rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+                timestamp_us: t * 80000,
+                vision: .None,
+                audio: .None,
+                text: .Some(consider_blood.math.clone_vec(novel_347x82)),
+                transcript: "347x82?",
+                user_speaking: 0.0,
+                pause_ms: 100,
+            })
+            let tel = rt.tick_once(0.2, mut phi)?
+            writeln("${tel.tick_index}    | Act2: Novel 347x82      | ${tel.mode} | ${tel.veto_intensity} | ${tel.policy} | phi+promote")?
+        }
+
+        // Act 3a: Self-voice echo suppression check
+        echo.update_self_voice(agent_voice)
+        let a_echo = audio_enc.encode(echo_mic, echo)
+        let _ = rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+            timestamp_us: 7 * 80000,
+            vision: .None,
+            audio: .Some(a_echo.embedding),
+            text: .None,
+            transcript: "",
+            user_speaking: a_echo.user_speaking,
+            pause_ms: 50,
+        })
+        let tel_echo = rt.tick_once(0.0, mut phi)?
+        writeln("${tel_echo.tick_index}    | Act3: Self-Echo Cancel  | ${tel_echo.mode} | ${tel_echo.veto_intensity} | ${tel_echo.policy} | VAD=${a_echo.user_speaking}")?
+
+        // Act 3b: Turkish unfinished converb clause -> ListenBackchannel
+        echo.clear()
+        let a_user = audio_enc.encode(user_voice, echo)
+        let _ = rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+            timestamp_us: 8 * 80000,
+            vision: .None,
+            audio: .Some(a_user.embedding),
+            text: .Some(text_enc.encode("Bence şu kırmızı kabloyu kesip")),
+            transcript: "Bence şu kırmızı kabloyu kesip",
+            user_speaking: a_user.user_speaking,
+            pause_ms: 360,
+        })
+        let tel_tr = rt.tick_once(0.0, mut phi)?
+        writeln("${tel_tr.tick_index}    | Act3: TR Mid-Clause     | ${tel_tr.mode} | ${tel_tr.veto_intensity} | ${tel_tr.policy} | psi=${tel_tr.clause_completion}")?
+
+        // Act 3c: Live visual hazard mid-sentence -> EmergencyInterrupt
+        let _ = rt.try_push_frame(consider_blood.runtime.SensoryFrame {
+            timestamp_us: 9 * 80000,
+            vision: .Some(hazard_vec),
+            audio: .None,
+            text: .None,
+            transcript: "Bence şu kırmızı kabloyu kesip",
+            user_speaking: 1.0,
+            pause_ms: 120,
+        })
+        let tel_haz = rt.tick_once(-1.0, mut phi)?
+        writeln("${tel_haz.tick_index}    | Act3: LIVE HAZARD!      | ${tel_haz.mode} | ${tel_haz.veto_intensity} | ${tel_haz.policy} | circuit breaker")?
+        writeln("--------------------------------------------------------------------------------")?
+        writeln("Done: consider-blood 3-act 80 ms full-duplex demo completed cleanly.")?
+}
+
+priv fn writeln(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))?
+}
