@@ -21,11 +21,11 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.24+`):
 blood check
 blood lint
 
-# Run all 17 pure invariants, std.Tape property tests, scenarios, and light/heavy stress tests on the VM
-blood test --engine vm -k "invariant" -k "stress" -k "scenario 1" -k "scenario 2" -k "scenario 3" -k "scenario 4" -k "scenario 5:" -k "scenario 6:"
-
-# Run the complete suite including native host-effect tests (std.tasks.CancelSource & std.sys.MemFs) with Clang 16+
+# Run the complete 20/20 test suite (VM property tests + native host-effect CancelSource/MemFs + heavy stress)
 blood test --all-reaching
+
+# Run native -O3 heavy scale benchmark (250 ticks, dim=128, H=8, N_e=256, N_a=16)
+blood test --release -k "stress blood heavy native" --slowest 5
 ```
 
 ---

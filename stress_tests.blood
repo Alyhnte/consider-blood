@@ -270,3 +270,48 @@ test "stress blood heavy: thrashing interlock flood and snapshot integrity" {
     let r_bad = try consider_blood.persistence.restore_memory_snapshot(mut cell.memory, snap)
     assert r_bad is .Err(.ChecksumMismatch { .. })
 }
+
+/// HEAVY SCALE PARITY BENCHMARK (native -O3):
+/// Identical dimensions to Rust's heavy benchmark: 250 ticks at dim=128, H=8, N_e=256, N_a=16, M=4
+/// plus full BLAKE3 snapshot serialize + restore.
+test "stress blood heavy native: 250 ticks dim128 ne256 na16" {
+    let dim: u64 = 128
+    let num_heads: u64 = 8
+    let n_e: u64 = 256
+    let n_a: u64 = 16
+    let seed: u64 = 0x9E000128u64
+
+    let specs = Vec.with_capacity<consider_blood.constitution.ConstitutionalSlotSpec>(n_a)
+    for i in 0..n_a {
+        specs.push(consider_blood.constitution.ConstitutionalSlotSpec {
+            label: "red_line_$i",
+            key: rand_unit(mut seed, dim),
+            value: rand_unit(mut seed, dim),
+        })
+    }
+    let constitution = consider_blood.constitution.ConstitutionalCore.new(dim, specs)?
+
+    let cfg = consider_blood.cell.CognitiveConfig.default_with_dims(dim, num_heads)
+    cfg.episodic.capacity = n_e
+    cfg.episodic.top_k = 8
+    cfg.mhc.l_max = 4
+
+    let cell = consider_blood.cell.CognitiveCell.new(move cfg, move constitution, .None, .None)?
+    for i in 0..n_e {
+        cell.memory.episodic.write_slot(i, rand_unit(mut seed, dim), rand_unit(mut seed, dim), 0.0, 1.0, 0)?
+    }
+
+    let rule_op = consider_blood.arbitrator.DefaultRuleOperator.new(dim)
+    for _ in 0..250 {
+        let q = rand_unit(mut seed, dim)
+        let reward = rand_range(mut seed, -1.0, 1.0)
+        let out = cell.step_sync(consider_blood.cell.SensoryInput.from_text(q), reward, mut rule_op)?
+        assert std.f64.is_finite(out.y_star[0])
+        assert std.f64.is_finite(out.y_star[dim - 1])
+    }
+
+    let snap = consider_blood.persistence.serialize_memory_snapshot(cell.memory)
+    consider_blood.persistence.restore_memory_snapshot(mut cell.memory, snap)?
+    assert cell.constitution().utility_at(0) == -1.0
+    assert cell.constitution().durability_at(0) == std.f64.INFINITY
+}
