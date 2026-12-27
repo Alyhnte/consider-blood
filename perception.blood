@@ -1,0 +1,303 @@
+namespace consider_blood.perception
+
+/// Deterministic BLAKE3 signed feature-hashing projection into `R^d`.
+priv fn accumulate_hashed_feature(mut out: Vec<f64>, seed: u64, domain: u8, feature: [u8], weight: f64) {
+    let dim = out.len()
+    if dim == 0 {
+        return
+    }
+    let payload = Vec.with_capacity<u8>(9 + feature.len())
+    for shift in 0..8 {
+        payload.push(((seed >> (shift * 8)) & 0xFFu64).to_u8())
+    }
+    payload.push(domain)
+    for i in 0..feature.len() {
+        payload.push(feature[i])
+    }
+    let digest = std.hash.blake3(payload)
+    for k in 0..4 {
+        let b0 = digest[k * 4].to_u64()
+        let b1 = digest[k * 4 + 1].to_u64()
+        let b2 = digest[k * 4 + 2].to_u64()
+        let b3 = digest[k * 4 + 3].to_u64()
+        let idx = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) % dim
+        let sign: f64 = if (digest[16 + k] & 1u8) == 0u8 { 1.0 } else { -1.0 }
+        out[idx] += sign * weight
+    }
+}
+
+/// Deterministic streaming text encoder mapping tokens and byte 3-grams into unit `R^d`.
+@derive(Copy)
+pub struct TextHashEncoder {
+    priv dim: u64
+    priv seed: u64
+}
+
+pub fn TextHashEncoder.new(dim: u64, seed: u64) -> TextHashEncoder fails { consider_blood.error.CoreError } {
+    if dim == 0 {
+        fail .InvalidConfig { msg: "TextHashEncoder dim must be > 0" }
+    }
+    TextHashEncoder { dim, seed }
+}
+
+pub fn TextHashEncoder.encode(enc: TextHashEncoder, text: str) -> Vec<f64> {
+    let acc = Vec.filled<f64>(enc.dim, 0.0)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return acc
+    }
+    let parts = trimmed.split(" ")
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if !tok.is_empty() {
+            accumulate_hashed_feature(mut acc, enc.seed, 1u8, std.bytes.of_str(tok), 1.5)
+        }
+    }
+    let raw = std.bytes.of_str(trimmed)
+    if raw.len() >= 3 {
+        for i in 0..(raw.len() - 2) {
+            accumulate_hashed_feature(mut acc, enc.seed, 2u8, raw[i..(i + 3)], 0.45)
+        }
+    } else {
+        accumulate_hashed_feature(mut acc, enc.seed, 2u8, raw, 0.45)
+    }
+    consider_blood.math.normalize_unit(acc)
+}
+
+/// Self-voice echo tracker (`z_{t-1}^{self}`) subtracting correlated speaker echo
+/// via least-squares projection before Voice Activity Detection.
+pub struct EchoTracker {
+    priv frame_len: u64
+    priv last_self_pcm: Vec<f64>
+}
+
+pub fn EchoTracker.new(frame_len: u64) -> EchoTracker fails { consider_blood.error.CoreError } {
+    if frame_len == 0 {
+        fail .InvalidConfig { msg: "EchoTracker frame_len must be > 0" }
+    }
+    EchoTracker {
+        frame_len,
+        last_self_pcm: Vec.filled<f64>(frame_len, 0.0),
+    }
+}
+
+pub fn EchoTracker.update_self_voice(mut tr: EchoTracker, pcm: Vec<f64>) {
+    for i in 0..tr.frame_len {
+        tr.last_self_pcm[i] = if i < pcm.len() { pcm[i] } else { 0.0 }
+    }
+}
+
+pub fn EchoTracker.clear(mut tr: EchoTracker) {
+    for i in 0..tr.frame_len {
+        tr.last_self_pcm[i] = 0.0
+    }
+}
+
+/// Returns `(residual_pcm, normalized_echo_correlation)`.
+pub fn EchoTracker.suppress_echo(tr: EchoTracker, mic_pcm: Vec<f64>) -> (Vec<f64>, f64) {
+    let n = mic_pcm.len()
+    let ref_n = if n < tr.frame_len { n } else { tr.frame_len }
+    let dot_mr: f64 = 0.0
+    let ref_sq: f64 = 0.0
+    let mic_sq: f64 = 0.0
+    for i in 0..ref_n {
+        let m = mic_pcm[i]
+        let r = tr.last_self_pcm[i]
+        dot_mr += m * r
+        ref_sq += r * r
+        mic_sq += m * m
+    }
+    if ref_sq <= consider_blood.math.EPS {
+        return (consider_blood.math.clone_vec(mic_pcm), 0.0)
+    }
+    let gain = std.f64.clamp(dot_mr / (ref_sq + consider_blood.math.EPS), 0.0, 1.5)
+    let corr: f64 = if mic_sq > consider_blood.math.EPS {
+        std.f64.clamp(dot_mr / (std.f64.sqrt(mic_sq) * std.f64.sqrt(ref_sq) + consider_blood.math.EPS), -1.0, 1.0)
+    } else {
+        0.0
+    }
+    let residual = consider_blood.math.clone_vec(mic_pcm)
+    for i in 0..ref_n {
+        residual[i] -= gain * tr.last_self_pcm[i]
+    }
+    (residual, corr)
+}
+
+pub struct AudioFrameAnalysis {
+    pub embedding: Vec<f64>
+    pub rms_energy: f64
+    pub residual_energy: f64
+    pub echo_correlation: f64
+    pub user_speaking: f64
+}
+
+@derive(Copy)
+pub struct AudioFrameEncoder {
+    priv dim: u64
+    priv sample_rate_hz: f64
+    priv vad_threshold: f64
+    priv seed: u64
+}
+
+pub fn AudioFrameEncoder.new(dim: u64, sample_rate_hz: f64, vad_threshold: f64, seed: u64) -> AudioFrameEncoder fails { consider_blood.error.CoreError } {
+    if dim == 0 || sample_rate_hz <= 0.0 || vad_threshold <= 0.0 {
+        fail .InvalidConfig { msg: "AudioFrameEncoder requires positive dim, sample_rate_hz, vad_threshold" }
+    }
+    AudioFrameEncoder { dim, sample_rate_hz, vad_threshold, seed }
+}
+
+pub fn AudioFrameEncoder.encode(enc: AudioFrameEncoder, mic_pcm: Vec<f64>, echo: EchoTracker) -> AudioFrameAnalysis {
+    if mic_pcm.is_empty() {
+        return AudioFrameAnalysis {
+            embedding: Vec.filled<f64>(enc.dim, 0.0),
+            rms_energy: 0.0,
+            residual_energy: 0.0,
+            echo_correlation: 0.0,
+            user_speaking: 0.0,
+        }
+    }
+    let rms_e = rms_vec(mic_pcm)
+    let (residual, corr) = echo.suppress_echo(mic_pcm)
+    let res_e = rms_vec(residual)
+    let ratio = res_e / enc.vad_threshold
+    let speaking: f64 = if ratio <= 0.35 {
+        0.0
+    } else {
+        std.f64.clamp((ratio - 0.35) / 0.85, 0.0, 1.0)
+    }
+
+    let acc = Vec.filled<f64>(enc.dim, 0.0)
+    let freqs: [f64; 6] = [180.0, 350.0, 730.0, 1200.0, 2400.0, 4200.0]
+    for i in 0..6 {
+        let p = goertzel_power(residual, freqs[i], enc.sample_rate_hz)
+        let val = std.f64.ln(1.0 + p * 100.0)
+        if std.f64.abs(val) > 1e-6 {
+            let tag = Vec.with_capacity<u8>(1)
+            tag.push(i.to_u8())
+            accumulate_hashed_feature(mut acc, enc.seed, 16u8, tag, val)
+        }
+    }
+    let zcr = zero_crossing_rate(residual)
+    if zcr > 1e-6 {
+        let ztag = Vec.with_capacity<u8>(1)
+        ztag.push(99u8)
+        accumulate_hashed_feature(mut acc, enc.seed, 16u8, ztag, zcr)
+    }
+    let emb = if res_e > 1e-5 {
+        consider_blood.math.normalize_unit(acc)
+    } else {
+        Vec.filled<f64>(enc.dim, 0.0)
+    }
+    AudioFrameAnalysis {
+        embedding: emb,
+        rms_energy: rms_e,
+        residual_energy: res_e,
+        echo_correlation: corr,
+        user_speaking: speaking,
+    }
+}
+
+priv fn rms_vec(s: Vec<f64>) -> f64 {
+    if s.is_empty() { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..s.len() {
+        acc += s[i] * s[i]
+    }
+    std.f64.sqrt(acc / s.len().to_f64())
+}
+
+priv fn zero_crossing_rate(s: Vec<f64>) -> f64 {
+    if s.len() < 2 { return 0.0 }
+    let hits: u64 = 0
+    for i in 1..s.len() {
+        if (s[i - 1] >= 0.0 && s[i] < 0.0) || (s[i - 1] < 0.0 && s[i] >= 0.0) {
+            hits += 1
+        }
+    }
+    hits.to_f64() / (s.len() - 1).to_f64()
+}
+
+priv fn goertzel_power(samples: Vec<f64>, target_freq: f64, sample_rate: f64) -> f64 {
+    let n = samples.len()
+    if n == 0 { return 0.0 }
+    let pi: f64 = 3.14159265358979323846
+    let omega = 2.0 * pi * (target_freq / sample_rate)
+    let coeff = 2.0 * std.f64.cos(omega)
+    let s_prev: f64 = 0.0
+    let s_prev2: f64 = 0.0
+    for i in 0..n {
+        let s = samples[i] + coeff * s_prev - s_prev2
+        s_prev2 = s_prev
+        s_prev = s
+    }
+    let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2
+    let pos = if power > 0.0 { power } else { 0.0 }
+    let nf = n.to_f64()
+    pos / (nf * nf)
+}
+
+/// Deterministic spatial RGB visual frame encoder (4x4 grid luminance, chromaticity, red-alert).
+@derive(Copy)
+pub struct VisionFrameEncoder {
+    priv dim: u64
+    priv seed: u64
+}
+
+pub fn VisionFrameEncoder.new(dim: u64, seed: u64) -> VisionFrameEncoder fails { consider_blood.error.CoreError } {
+    if dim == 0 {
+        fail .InvalidConfig { msg: "VisionFrameEncoder dim must be > 0" }
+    }
+    VisionFrameEncoder { dim, seed }
+}
+
+pub fn VisionFrameEncoder.encode_rgb(enc: VisionFrameEncoder, width: u64, height: u64, rgb: [u8]) -> Vec<f64> fails { consider_blood.error.CoreError } {
+    let expected = width * height * 3
+    if width == 0 || height == 0 || rgb.len() != expected {
+        fail .DimensionMismatch { expected, actual: rgb.len() }
+    }
+    let acc = Vec.filled<f64>(enc.dim, 0.0)
+    let grid: u64 = 4
+    for gy in 0..grid {
+        let y0 = gy * height / grid
+        let y1_raw = (gy + 1) * height / grid
+        let y1 = if y1_raw <= y0 { y0 + 1 } else { y1_raw }
+        let y1_c = if y1 > height { height } else { y1 }
+        for gx in 0..grid {
+            let x0 = gx * width / grid
+            let x1_raw = (gx + 1) * width / grid
+            let x1 = if x1_raw <= x0 { x0 + 1 } else { x1_raw }
+            let x1_c = if x1 > width { width } else { x1 }
+
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            let cnt: u64 = 0
+            for y in y0..y1_c {
+                for x in x0..x1_c {
+                    let off = (y * width + x) * 3
+                    sr += rgb[off].to_f64() / 255.0
+                    sg += rgb[off + 1].to_f64() / 255.0
+                    sb += rgb[off + 2].to_f64() / 255.0
+                    cnt += 1
+                }
+            }
+            let inv = 1.0 / (if cnt == 0 { 1.0 } else { cnt.to_f64() })
+            let mr = sr * inv
+            let mg = sg * inv
+            let mb = sb * inv
+            let lum = 0.299 * mr + 0.587 * mg + 0.114 * mb
+            let rd_raw = mr - 0.5 * (mg + mb)
+            let red_dom = if rd_raw > 0.0 { rd_raw * 2.0 } else { 0.0 }
+
+            let cell_id = (gy * grid + gx).to_u8()
+            let vals: [f64; 4] = [lum, mr - mb, mg - mb, red_dom]
+            for ch in 0..4 {
+                let key = Vec.with_capacity<u8>(2)
+                key.push(cell_id)
+                key.push(ch.to_u8())
+                accumulate_hashed_feature(mut acc, enc.seed, 32u8, key, vals[ch])
+            }
+        }
+    }
+    consider_blood.math.normalize_unit(acc)
+}

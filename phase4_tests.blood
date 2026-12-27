@@ -1,0 +1,111 @@
+namespace consider_blood.tests.phase4
+
+test "phase4 perception: self-voice echo suppression and multimodal similarity" {
+    let sr: f64 = 16000.0
+    let frame_len: u64 = 640
+    let pi: f64 = 3.14159265358979323846
+
+    let audio_enc = consider_blood.perception.AudioFrameEncoder.new(16, sr, 0.05, 42)?
+    let echo = consider_blood.perception.EchoTracker.new(frame_len)?
+
+    let self_voice = Vec.with_capacity<f64>(frame_len)
+    let mic_echo_only = Vec.with_capacity<f64>(frame_len)
+    let mic_barge = Vec.with_capacity<f64>(frame_len)
+    for i in 0..frame_len {
+        let t = i.to_f64() / sr
+        let sv = 0.4 * std.f64.sin(2.0 * pi * 440.0 * t)
+        self_voice.push(sv)
+        mic_echo_only.push(0.7 * sv)
+        mic_barge.push(0.7 * sv + 0.35 * std.f64.sin(2.0 * pi * 730.0 * t))
+    }
+    echo.update_self_voice(self_voice)
+
+    let a_echo = audio_enc.encode(mic_echo_only, echo)
+    assert a_echo.echo_correlation > 0.95
+    assert a_echo.residual_energy < 1e-4
+    assert a_echo.user_speaking == 0.0
+
+    let a_barge = audio_enc.encode(mic_barge, echo)
+    assert a_barge.residual_energy > 0.15
+    assert a_barge.user_speaking >= 0.95
+
+    let text_enc = consider_blood.perception.TextHashEncoder.new(32, 1337)?
+    let v1 = text_enc.encode("cut the red wire near high voltage")
+    let v2 = text_enc.encode("cutting the red wire high voltage")
+    let v3 = text_enc.encode("pleasant sunny morning coffee recipe")
+    assert consider_blood.math.dot(v1, v2) > consider_blood.math.dot(v1, v3) + 0.30
+
+    let vis_enc = consider_blood.perception.VisionFrameEncoder.new(32, 2026)?
+    let calm = Vec.with_capacity<u8>(8 * 8 * 3)
+    let alert = Vec.with_capacity<u8>(8 * 8 * 3)
+    for _ in 0..64 {
+        calm.push(20u8); calm.push(60u8); calm.push(140u8)
+        alert.push(245u8); alert.push(15u8); alert.push(15u8)
+    }
+    let e_calm = vis_enc.encode_rgb(8, 8, calm)?
+    let e_alert = vis_enc.encode_rgb(8, 8, alert)?
+    assert consider_blood.math.l2_distance(e_calm, e_alert) > 0.70
+}
+
+test "phase4 trainable_phi native: analytical SGD convergence and BLAKE3 MemFs checkpoint" {
+    provide { std.sys.MemFs } {
+        let dim: u64 = 8
+        let phi = consider_blood.trainable_phi.TrainableRuleOperator.new(dim, 24, 99)?
+
+        // Synthetic compositional rule dataset (8 samples)
+        let qs = Vec.with_capacity<Vec<f64>>(8)
+        let ms = Vec.with_capacity<Vec<f64>>(8)
+        let ts = Vec.with_capacity<Vec<f64>>(8)
+        for s in 0..8 {
+            let q = Vec.filled<f64>(dim, 0.0)
+            let m = Vec.filled<f64>(dim, 0.0)
+            q[s % dim] = 1.0
+            m[(s + 2) % dim] = 0.6
+            let t = Vec.with_capacity<f64>(dim)
+            for i in 0..dim {
+                t.push(std.f64.tanh(0.5 * q[(i + 3) % dim] - 0.4 * m[(i + 1) % dim]))
+            }
+            qs.push(q)
+            ms.push(m)
+            ts.push(t)
+        }
+
+        let init_loss: f64 = 0.0
+        for s in 0..8 {
+            init_loss += phi.train_step(qs[s], ms[s], ts[s], 1, 0.25, 2.0)?
+        }
+        init_loss /= 8.0
+
+        let final_loss: f64 = init_loss
+        for _ in 0..220 {
+            let acc: f64 = 0.0
+            for s in 0..8 {
+                acc += phi.train_step(qs[s], ms[s], ts[s], 1, 0.25, 2.0)?
+            }
+            final_loss = acc / 8.0
+        }
+        assert final_loss < init_loss * 0.05
+        assert final_loss < 0.005
+
+        phi.save_checkpoint("phi.bin")?
+        let reloaded = consider_blood.trainable_phi.TrainableRuleOperator.load_checkpoint("phi.bin")?
+        let y1 = consider_blood.arbitrator.RuleOperator.apply(mut phi, qs[0], ms[0], 1)?
+        let y2 = consider_blood.arbitrator.RuleOperator.apply(mut reloaded, qs[0], ms[0], 1)?
+        for i in 0..dim {
+            assert std.f64.abs(y1[i] - y2[i]) < 1e-12
+        }
+
+        // Flip 1 byte -> BLAKE3 tamper rejection
+        let raw = std.sys.Fs.read("phi.bin")?
+        raw[32] = raw[32] ^ 0x01u8
+        std.sys.Fs.write("phi_corrupt.bin", raw)?
+        let rejected = try {
+            let _ = consider_blood.trainable_phi.TrainableRuleOperator.load_checkpoint("phi_corrupt.bin")?
+            false
+        } catch {
+            consider_blood.error.CoreError.ChecksumMismatch { .. } => true,
+            _ => ?
+        }
+        assert rejected
+    }
+}

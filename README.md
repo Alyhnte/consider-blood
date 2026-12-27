@@ -21,7 +21,7 @@ Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.25+`):
 blood check
 blood lint
 
-# Run the complete 24/24 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel + heavy stress)
+# Run the complete 26/26 test suite (VM property tests + native host-effect CancelSource/MemFs/ReadMap/Channel/TrainablePhi + heavy stress)
 blood test --all-reaching
 
 # Run native -O3 heavy scale benchmark (250 ticks, dim=128, H=8, N_e=256, N_a=16)
@@ -51,6 +51,8 @@ consider-blood/
 ├── arbitrator.blood        # KAIST arbitrator, Sinkhorn mHC & RuleOperator trait
 ├── duplex.blood            # 80 ms full-duplex communication gate (w_1 > w_4)
 ├── syntax.blood            # Agglutinative (Turkish/English) clause & backchannel estimator
+├── perception.blood        # Streaming text/audio/vision encoders & self-voice EchoTracker
+├── trainable_phi.blood     # Trainable 2-layer residual MLP RuleOperator + BLAKE3 checkpoints
 ├── runtime.blood           # Linear std.sync.Channel<SensoryFrame> 80 ms full-duplex runtime
 ├── interlock.blood         # Linear ApprovedAction & single-use BLAKE3 interlock
 ├── persistence.blood       # BLAKE3-signed snapshots via std.sys.Fs / MemFs
@@ -58,6 +60,7 @@ consider-blood/
 ├── invariants_tests.blood  # 5 mathematical invariants + std.Tape property tests
 ├── scenarios_tests.blood   # 4 behavioral scenarios + cancellation + snapshot tests
 ├── phase2_tests.blood      # SIMD, syntax, linear ReadMap mmap & Channel runtime tests
+├── phase4_tests.blood      # Multimodal perception, EchoTracker & TrainableRuleOperator SGD tests
 └── stress_tests.blood      # Light & heavy adversarial numerical/interlock stress suite
 ```
 
@@ -68,5 +71,5 @@ consider-blood/
 - [x] **Memory-Mapped Engram (`std.ReadMap`):** Zero-copy DRAM-offload $O(1)$ engram store with `BLAKE3` integrity verification (`mmap_engram.blood`).
 - [x] **Bounded 80 ms Full-Duplex Runtime & Agglutinative Syntax (`std.sync.Channel`):** Stale-backlog dropping `DuplexRuntime` (`runtime.blood`) + Turkish/English syntactic turn-taking estimator (`syntax.blood`).
 - [x] **SIMD Vectorization (`std.simd.f64x4`):** Vectorized dot products and episodic cosine scans (`simd_ops.blood`).
-- [ ] **GPU Compute Shaders (`pkg/gpu`):** Offload large-scale episodic scans and CMS updates to GPU compute shaders once Blood's `pkg/gpu` matures.
-- [ ] **Native Multimodal Encoders & Trained $\Phi_\theta$:** Streaming audio/vision capture and learned latent rule operators.
+- [x] **Native Multimodal Encoders, Echo Suppression & Trainable $\Phi_\theta$:** `TextHashEncoder`, `AudioFrameEncoder` + `EchoTracker`, `VisionFrameEncoder` (`perception.blood`), and analytical SGD `TrainableRuleOperator` with `BLAKE3` checkpoints (`trainable_phi.blood`).
+- [ ] **GPU Compute Shaders (`pkg/gpu`):** Offload large-scale episodic scans, Sinkhorn-Knopp, and CMS updates to GPU compute shaders once Blood's `pkg/gpu` matures.

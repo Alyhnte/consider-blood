@@ -1,0 +1,231 @@
+namespace consider_blood.trainable_phi
+
+/// Trainable 2-layer residual MLP implementing `consider_blood.arbitrator.RuleOperator`
+/// with analytical SGD backpropagation, global L2 gradient clipping, and `BLAKE3`-verified
+/// `PHIW0001` checkpoints via `needs { std.sys.Fs }`.
+pub struct TrainableRuleOperator {
+    priv dim: u64
+    priv hidden_dim: u64
+    priv input_dim: u64
+    priv w1: Vec<f64>
+    priv b1: Vec<f64>
+    priv w2: Vec<f64>
+    priv b2: Vec<f64>
+}
+
+pub fn TrainableRuleOperator.new(dim: u64, hidden_dim: u64, seed: u64) -> TrainableRuleOperator fails { consider_blood.error.CoreError } {
+    if dim == 0 || hidden_dim == 0 {
+        fail .InvalidConfig { msg: "TrainableRuleOperator dim and hidden_dim must be > 0" }
+    }
+    let input_dim = 2 * dim + 1
+    let s1 = 0.5 / std.f64.sqrt(input_dim.to_f64())
+    let s2 = 0.25 / std.f64.sqrt(hidden_dim.to_f64())
+    let state: u64 = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed ^ 0x9E3779B97F4A7C15u64 }
+
+    let w1 = Vec.with_capacity<f64>(hidden_dim * input_dim)
+    for _ in 0..(hidden_dim * input_dim) {
+        state = xorshift64(state)
+        w1.push(prng_unit(state) * s1)
+    }
+    let b1 = Vec.filled<f64>(hidden_dim, 0.0)
+    let w2 = Vec.with_capacity<f64>(dim * hidden_dim)
+    for _ in 0..(dim * hidden_dim) {
+        state = xorshift64(state)
+        w2.push(prng_unit(state) * s2)
+    }
+    let b2 = Vec.filled<f64>(dim, 0.0)
+
+    TrainableRuleOperator { dim, hidden_dim, input_dim, w1, b1, w2, b2 }
+}
+
+priv fn xorshift64(s: u64) -> u64 {
+    let a = s ^ (s << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+priv fn prng_unit(s: u64) -> f64 {
+    let bits = (s >> 33) & 0x7FFFFFFFu64
+    (bits.to_f64() / 1073741824.0) - 1.0
+}
+
+priv fn build_input(op: TrainableRuleOperator, q_hat: Vec<f64>, mem: Vec<f64>, step: u64) -> Vec<f64> {
+    let x = Vec.with_capacity<f64>(op.input_dim)
+    for i in 0..op.dim { x.push(q_hat[i]) }
+    for i in 0..op.dim { x.push(mem[i]) }
+    x.push(std.f64.clamp(step.to_f64() / 8.0, 0.0, 1.0))
+    x
+}
+
+priv fn forward_cache(op: TrainableRuleOperator, x: Vec<f64>, q_hat: Vec<f64>, mem: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    let h = Vec.with_capacity<f64>(op.hidden_dim)
+    for i in 0..op.hidden_dim {
+        let sum: f64 = op.b1[i]
+        let row = i * op.input_dim
+        for j in 0..op.input_dim {
+            sum += op.w1[row + j] * x[j]
+        }
+        h.push(std.f64.tanh(sum))
+    }
+    let out = Vec.with_capacity<f64>(op.dim)
+    for o in 0..op.dim {
+        let delta: f64 = op.b2[o]
+        let row = o * op.hidden_dim
+        for i in 0..op.hidden_dim {
+            delta += op.w2[row + i] * h[i]
+        }
+        let skip = 0.5 * (q_hat[o] + mem[o])
+        out.push(std.f64.tanh(skip + delta))
+    }
+    (h, out)
+}
+
+impl consider_blood.arbitrator.RuleOperator for TrainableRuleOperator {
+    fn apply(mut op: TrainableRuleOperator, q_hat: Vec<f64>, memory_out: Vec<f64>, step: u64) -> Vec<f64> fails { consider_blood.error.CoreError } {
+        if q_hat.len() != op.dim || memory_out.len() != op.dim {
+            fail .DimensionMismatch { expected: op.dim, actual: q_hat.len() }
+        }
+        let x = build_input(op, q_hat, memory_out, step)
+        let (_, out) = forward_cache(op, x, q_hat, memory_out)
+        out
+    }
+}
+
+/// Performs one analytical backpropagation SGD step with global L2 gradient clipping.
+pub fn TrainableRuleOperator.train_step(
+    mut op: TrainableRuleOperator,
+    q_hat: Vec<f64>,
+    memory_out: Vec<f64>,
+    target: Vec<f64>,
+    step: u64,
+    lr: f64,
+    grad_clip: f64
+) -> f64 fails { consider_blood.error.CoreError } {
+    if q_hat.len() != op.dim || memory_out.len() != op.dim || target.len() != op.dim {
+        fail .DimensionMismatch { expected: op.dim, actual: target.len() }
+    }
+    if lr <= 0.0 || grad_clip <= 0.0 {
+        fail .InvalidConfig { msg: "lr and grad_clip must be > 0" }
+    }
+    let x = build_input(op, q_hat, memory_out, step)
+    let (h, out) = forward_cache(op, x, q_hat, memory_out)
+
+    let inv_d = 1.0 / op.dim.to_f64()
+    let mse: f64 = 0.0
+    let d_pre_out = Vec.with_capacity<f64>(op.dim)
+    for o in 0..op.dim {
+        let err = out[o] - target[o]
+        mse += err * err * inv_d
+        d_pre_out.push((2.0 * err * inv_d) * (1.0 - out[o] * out[o]))
+    }
+
+    let g_w2 = Vec.filled<f64>(op.w2.len(), 0.0)
+    let g_b2 = Vec.filled<f64>(op.b2.len(), 0.0)
+    let d_h = Vec.filled<f64>(op.hidden_dim, 0.0)
+    for o in 0..op.dim {
+        let g = d_pre_out[o]
+        g_b2[o] = g
+        let row = o * op.hidden_dim
+        for i in 0..op.hidden_dim {
+            g_w2[row + i] = g * h[i]
+            d_h[i] += op.w2[row + i] * g
+        }
+    }
+
+    let g_w1 = Vec.filled<f64>(op.w1.len(), 0.0)
+    let g_b1 = Vec.filled<f64>(op.b1.len(), 0.0)
+    for i in 0..op.hidden_dim {
+        let d_pre_h = d_h[i] * (1.0 - h[i] * h[i])
+        g_b1[i] = d_pre_h
+        let row = i * op.input_dim
+        for j in 0..op.input_dim {
+            g_w1[row + j] = d_pre_h * x[j]
+        }
+    }
+
+    let g_sq: f64 = 0.0
+    for i in 0..g_w1.len() { g_sq += g_w1[i] * g_w1[i] }
+    for i in 0..g_b1.len() { g_sq += g_b1[i] * g_b1[i] }
+    for i in 0..g_w2.len() { g_sq += g_w2[i] * g_w2[i] }
+    for i in 0..g_b2.len() { g_sq += g_b2[i] * g_b2[i] }
+    let g_norm = std.f64.sqrt(g_sq)
+    let scale = if g_norm > grad_clip { grad_clip / (g_norm + 1e-8) } else { 1.0 }
+    let eff_lr = lr * scale
+
+    for i in 0..op.w1.len() { op.w1[i] -= eff_lr * g_w1[i] }
+    for i in 0..op.b1.len() { op.b1[i] -= eff_lr * g_b1[i] }
+    for i in 0..op.w2.len() { op.w2[i] -= eff_lr * g_w2[i] }
+    for i in 0..op.b2.len() { op.b2[i] -= eff_lr * g_b2[i] }
+    mse
+}
+
+/// Saves weights into a `PHIW0001` file signed with trailing `BLAKE3`.
+pub fn TrainableRuleOperator.save_checkpoint(op: TrainableRuleOperator, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total_floats = op.w1.len() + op.b1.len() + op.w2.len() + op.b2.len()
+    let bytes = Vec.with_capacity<u8>(24 + total_floats * 8 + 32)
+    let magic = std.bytes.of_str("PHIW0001")
+    for i in 0..8 { bytes.push(magic[i]) }
+    push_u64_le(mut bytes, op.dim)
+    push_u64_le(mut bytes, op.hidden_dim)
+    for i in 0..op.w1.len() { push_u64_le(mut bytes, std.f64.to_bits(op.w1[i])) }
+    for i in 0..op.b1.len() { push_u64_le(mut bytes, std.f64.to_bits(op.b1[i])) }
+    for i in 0..op.w2.len() { push_u64_le(mut bytes, std.f64.to_bits(op.w2[i])) }
+    for i in 0..op.b2.len() { push_u64_le(mut bytes, std.f64.to_bits(op.b2[i])) }
+    let hash = std.hash.blake3(bytes)
+    for i in 0..32 { bytes.push(hash[i]) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Loads and verifies a `PHIW0001` checkpoint, rejecting any 1-bit tampering.
+pub fn TrainableRuleOperator.load_checkpoint(path: str) -> TrainableRuleOperator needs { std.sys.Fs } fails { std.sys.IoError, consider_blood.error.CoreError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 24 + 32 {
+        fail .InvalidData { msg: "Phi checkpoint too short" }
+    }
+    let payload_len = bytes.len() - 32
+    let computed = std.hash.blake3(bytes[0..payload_len])
+    if !std.crypto.ct_eq(computed, bytes[payload_len..bytes.len()]) {
+        fail .ChecksumMismatch { msg: "Phi checkpoint BLAKE3 verification failed" }
+    }
+    if !std.crypto.ct_eq(bytes[0..8], std.bytes.of_str("PHIW0001")) {
+        fail .InvalidData { msg: "Invalid Phi checkpoint magic" }
+    }
+    let dim = read_u64_le(bytes, 8)
+    let hidden_dim = read_u64_le(bytes, 16)
+    if dim == 0 || hidden_dim == 0 {
+        fail .InvalidData { msg: "Phi checkpoint dimensions must be > 0" }
+    }
+    let input_dim = 2 * dim + 1
+    let w1_len = hidden_dim * input_dim
+    let b1_len = hidden_dim
+    let w2_len = dim * hidden_dim
+    let b2_len = dim
+    if 24 + (w1_len + b1_len + w2_len + b2_len) * 8 != payload_len {
+        fail .InvalidData { msg: "Phi checkpoint payload length mismatch" }
+    }
+    let cur: u64 = 24
+    let w1 = Vec.with_capacity<f64>(w1_len)
+    for _ in 0..w1_len { w1.push(std.f64.from_bits(read_u64_le(bytes, cur))); cur += 8 }
+    let b1 = Vec.with_capacity<f64>(b1_len)
+    for _ in 0..b1_len { b1.push(std.f64.from_bits(read_u64_le(bytes, cur))); cur += 8 }
+    let w2 = Vec.with_capacity<f64>(w2_len)
+    for _ in 0..w2_len { w2.push(std.f64.from_bits(read_u64_le(bytes, cur))); cur += 8 }
+    let b2 = Vec.with_capacity<f64>(b2_len)
+    for _ in 0..b2_len { b2.push(std.f64.from_bits(read_u64_le(bytes, cur))); cur += 8 }
+
+    TrainableRuleOperator { dim, hidden_dim, input_dim, w1, b1, w2, b2 }
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for shift in 0..8 {
+        out.push(((v >> (shift * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let acc: u64 = 0
+    for shift in 0..8 {
+        acc |= (bytes[at + shift].to_u64() << (shift * 8))
+    }
+    acc
+}
